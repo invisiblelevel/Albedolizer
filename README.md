@@ -2,7 +2,7 @@
 
 **PBR Albedo Checker & Optimizer** — a tool for checking, correcting, and generating PBR maps from Albedo textures.
 
-![version](https://img.shields.io/badge/version-1.7.8-orange)
+![Version](https://img.shields.io/badge/version-1.7.9--beta-orange)
 ![Platform](https://img.shields.io/badge/platform-Windows-lightgrey)
 ![License](https://img.shields.io/badge/license-MIT-green)
 ![Python](https://img.shields.io/badge/python-3.10%2B-yellow)
@@ -46,49 +46,40 @@ Free Godot Editor add-on that generates PBR maps and auto-creates StandardMateri
 ## Screenshots
 ![Main UI](screenshots/main_int.png)
 
-## What's new in v1.7.8
+## What's new in v1.7.9-beta
+
+Performance and memory release. The app no longer needs 16 GB of RAM to open an 8K texture.
+
+### Memory
+- **PBR pipeline rewritten** — banded processing in 8/16-bit buffers instead of several float32 copies of the frame. Peak memory: 4K `2.1 GB → 0.57 GB`, 8K `8.4 GB → 1.9 GB`.
+- **Seamless filter fixed** — the hi-pass used a Gaussian with sigma ≈ 600 (kernel ~3600 px) and took 193 s on 4K. Now it runs on a downscaled copy: ~2 s on 4K, 8.6 s on 8K.
+- **Soap removal** — banded, 8K peak `6.1 GB → 1.2 GB`.
+- **Tiling preview** — no longer builds a 3×3 canvas at full resolution (+2.4 GB on 8K).
+- **16-bit PNG saving** — streamed row by row, no more 1.2 GB spikes per map.
+- **LUT AI model** — 8 MP input cap (was 32 MP), ONNX sessions run without a memory arena.
+- **CLIP** — loads on demand and can be released; 174 MB of models do not stay pinned forever.
 
 ### Fixed
-- **Chinese filenames broke Normal map save** — `cv2.imwrite` silently fails on Unicode paths on Windows. Replaced with `cv2.imencode` + `open(..., 'wb')` in `save_16bit_or_8bit` and `save_pbr_map`. Files with Chinese, Russian, or any non-ASCII names now save correctly.
-- **Viewer: cylinder and plane were transparent** — added `gl_FrontFacing` for two-sided normals, disabled `CULL_FACE`. Sphere no longer "floats" when rotating.
-- **Viewer: lighting was too harsh** — softer key light (2.5 → 1.6), reduced ambient (0.4/0.7 → 0.22/0.45), softer rim. Default exposure 0.75.
+- **16-bit height was broken** — values were not scaled to the 16-bit range, so normal/AO/edge were computed from a nearly black map.
+- **CLIP tokenizer without `transformers`** — the dependency was missing from `requirements.txt`, so material auto-detect failed on a clean install. A self-contained BPE tokenizer now ships with the app (ids match HuggingFace CLIP exactly on all 267 prompts).
+- **16-bit engine export** — used `cv2.imwrite`, which breaks on Chinese file names.
+- **Soap filter aliasing** — could return the same PIL object it received.
+- **Language auto-detect on first launch** — the default `ru` in settings overrode system detection.
+- **Version in About** is taken from `config.py` instead of being hardcoded.
 
-### Added
-- **HiDPI / 4K UI auto-scaling** — reads system DPI via Windows API, sets `page.window.scale`. `SetProcessDpiAwareness` is called before `ft.run()`.
-- **Viewer: Normal map support** — TBN matrix, two-sided normals.
-- **Viewer: AO support** — ambient occlusion multiplied into the IBL ambient term.
-- **Viewer: Height map support** — simple parallax offset with an adjustable slider (0.0–3.0).
-- **Viewer: Chinese UI** — Microsoft YaHei font, `zh` strings.
-- **Chinese installer** — Inno Setup ships with `ChineseSimplified.isl`, auto-detected on Chinese Windows.
+### Interface
+- **Custom window title bar** in the app theme: drag, double-click to maximize, hover-highlighted minimize / maximize / close buttons.
+- **Tab caching** — switching tabs no longer rebuilds hundreds of controls; shared progress bars are created once.
+- **Window size is remembered** between launches.
+- **Localization** — 30+ hardcoded Russian strings moved to translation keys; RU/EN/ZH key sets are in sync (311 keys each).
 
-### Changed
-- `viewer.py` — new `--normal`, `--ao`, `--height` CLI flags.
-- `ui/tab_pbr.py::pbr_open_viewer` — passes normal / ao / height paths to viewer.
-
-## Previous — v1.7.6-beta
-
-### Chinese localization
-- **Full Simplified Chinese UI** (中文) — every button, tab, header, dialog, and log message translated
-- **Segmented language switcher** in header — `RU | EN | 中文` chips, active one highlighted
-- **Auto-detect system language** on first launch — `ru` / `zh` / `en` picked from Windows UI locale
-- **Fallback to English** if the saved language is unknown or invalid
-- **Chinese manual** — full HTML guide now in RU / EN / 中文
-- **NotoSansSC font** bundled for correct CJK rendering, with system fallback
-
-### Batch processing fixes
-- **Critical fix:** double-clicking Batch / PBR Batch / Compress Batch no longer spawns parallel runs and corrupts output files. Added `batch_running`, `compress_batch_running`, `pbr_batch_running` flags.
-- **Memory leak fix:** worker pool instead of `asyncio.gather` — only N coroutines alive at once, not `len(files)`
-- **Memory leak fix:** explicit `del` + `gc.collect()` after each file, in a `finally` block
-- **Memory leak fix:** `LUTwithBGridModel` is now a singleton, loaded once per session, not per file
-- **Log panel optimization:** no more full ListView rebuild on every line — only appends/removes one `ft.Text`
-- **Thread pool capped at 4 workers** + `cv2.setNumThreads(1)` — keeps CPU and RAM stable on big batches
-
-### Changed
-- `config.py` cleaned up — dead `"emoji"` field removed from `TEXTURE_PROFILES` and `PROFILE_CATEGORIES`
-- All 50 presets and 7 categories now have Chinese translations
-- System requirements updated — 16 GB RAM minimum, 32 GB recommended
+### Repository
+- **`.gitignore` added** — build output, model weights, caches and IDE files stay out of git.
+- **Junk removed** — `.bak` copies, test images, `FiveK_sRGB.pth`, empty check files.
 
 ---
+
+## Previous: v1.7.6-beta
 
 ## Features
 
@@ -136,7 +127,6 @@ Free Godot Editor add-on that generates PBR maps and auto-creates StandardMateri
 ### Built-in 3D Viewer
 - Real-time PBR preview via OpenGL (`viewer.exe`)
 - **4 shapes:** Sphere / Cylinder / Cube / Plane
-- **Normal, AO and Height (parallax) support** — full PBR material preview
 - **Substance-style lighting** — key + fill + rim, ACES tone mapping, exposure slider
 - **Tiling panel** — click X/Y buttons in the window to change texture scale (1×1 to 16×16)
 - Rotate with LMB, zoom with mouse wheel
@@ -165,7 +155,6 @@ Free Godot Editor add-on that generates PBR maps and auto-creates StandardMateri
 
 ### Interface
 - Russian / English / Chinese with auto-detection
-- **HiDPI / 4K auto-scaling** — UI scales with system DPI
 - Interactive preview with zoom (0.5x–8x)
 - **Global hotkeys** — Ctrl+O, Ctrl+S, Ctrl+R, Ctrl+Z, Space, Enter
 - **Last opened folder is remembered** across sessions
@@ -177,7 +166,7 @@ Free Godot Editor add-on that generates PBR maps and auto-creates StandardMateri
 
 ### Installer (recommended)
 
-1. Download `Albedolizer_Setup_v1.7.8.exe` from the [latest release](../../releases/latest)
+1. Download `Albedolizer_Setup_v1.7.9-beta.exe` from the [latest release](../../releases/latest)
 2. Run the installer — it places everything in `Program Files\Albedolizer`
 3. Launch from Start Menu or Desktop shortcut
 
@@ -188,15 +177,15 @@ Free Godot Editor add-on that generates PBR maps and auto-creates StandardMateri
 | Parameter | Minimum | Recommended |
 |---|---|---|
 | **OS** | Windows 10 (64-bit) | Windows 11 (64-bit) |
-| **RAM** | 16 GB | 32 GB |
+| **RAM** | 8 GB | 16 GB |
 | **CPU** | 4 cores | 8+ cores |
 | **GPU** | not required | NVIDIA for 3D viewer |
 | **Disk** | 2 GB free | SSD, 5+ GB |
 
 **Important about memory:**
-- **16 GB** — comfortable work with textures up to 4K, single-file processing.
-- **32 GB** — batch processing of 8K textures, parallel threads, AI models.
-- **8 GB** — the app will start, but processing 4K/8K textures may cause freezes and `MemoryError`. Not recommended.
+- **8 GB** — comfortable single-file work with 4K textures after the 1.7.9 memory rework.
+- **16 GB** — 8K textures and batch processing without swapping.
+- **32 GB** — 8K batches with many threads and both AI models loaded.
 
 ---
 
@@ -227,7 +216,7 @@ Free Godot Editor add-on that generates PBR maps and auto-creates StandardMateri
 5. Optional: **Metal** → **By color** → pick on Albedo
 6. **Generate** → 7 maps
 7. Switch between maps with buttons on top — right panel changes per map
-8. **3D Preview** — opens the OpenGL viewer with Normal, AO and Height (parallax)
+8. **3D Preview** — opens the OpenGL viewer
 9. **Save all** — creates a `<name>_pbr/` folder
 
 ### Engine Export
@@ -277,7 +266,7 @@ Click **Info** in the header → **Manual** tab.
 - **[OpenCV](https://opencv.org/)** — Sobel filters, HSV manipulation
 - **[Moderngl](https://moderngl.readthedocs.io/)** + **[GLFW](https://www.glfw.org/)** + **[imgui-bundle](https://pypi.org/project/imgui-bundle/)** — 3D viewer with in-window controls
 - **[ONNX Runtime](https://onnxruntime.ai/)** — inference for CLIP and LUTwithBGrid
-- **[Transformers](https://huggingface.co/docs/transformers/)** + **[Tokenizers](https://huggingface.co/docs/tokenizers/)** — CLIP tokenizer
+- **Bundled CLIP BPE tokenizer** — no `transformers` dependency
 - **Autolevels** (XCiT-tiny) — AI color correction model
 
 ---
@@ -302,8 +291,8 @@ MIT — free to use, including in commercial projects.
 ---
 
 **Author:** INV.LVL  
-**Version:** 1.7.8  
-**Date:** 2026
+**Version:** 1.7.9-beta  
+**Date:** 2026-12
 
 ---
 
@@ -348,49 +337,40 @@ Albedolizer также доступен прямо внутри **Blender**, **U
 
 ---
 
-## Что нового в v1.7.8
+## Что нового в v1.7.9-beta
+
+Релиз про память и скорость. Для 8K-текстуры больше не нужно 16 ГБ ОЗУ.
+
+### Память
+- **PBR-пайплайн переписан** — полосовая обработка в 8/16-битных буферах вместо нескольких float32-копий кадра. Пик: 4K `2.1 ГБ → 0.57 ГБ`, 8K `8.4 ГБ → 1.9 ГБ`.
+- **Seamless починен** — hi-pass использовал гауссиан с sigma ≈ 600 (ядро ~3600 px) и занимал 193 с на 4K. Теперь считается на уменьшенной копии: ~2 с на 4K, 8.6 с на 8K.
+- **Удаление «мыла»** — полосами, пик на 8K `6.1 ГБ → 1.2 ГБ`.
+- **Превью тайлинга** — больше не строит холст 3×3 в полном разрешении (+2.4 ГБ на 8K).
+- **Сохранение 16-бит PNG** — потоково по строкам, без пиков на 1.2 ГБ на карту.
+- **LUT-модель** — вход ограничен 8 Мпикс (было 32), ONNX-сессии без арены памяти.
+- **CLIP** — грузится по требованию и может выгружаться; 174 МБ моделей не висят вечно.
 
 ### Исправлено
-- **Китайские имена файлов ломали сохранение Normal map** — `cv2.imwrite` молча падает на Unicode-путях в Windows. Заменён на `cv2.imencode` + `open(..., 'wb')` в `save_16bit_or_8bit` и `save_pbr_map`. Файлы с китайскими, русскими и любыми не-ASCII именами теперь сохраняются корректно.
-- **Вьюер: цилиндр и плоскость были прозрачными** — добавлен `gl_FrontFacing` для двусторонних нормалей, `CULL_FACE` выключен. Сфера больше не «плавает» при вращении.
-- **Вьюер: освещение слепило** — приглушён key light (2.5 → 1.6), снижен ambient (0.4/0.7 → 0.22/0.45), мягче rim. Дефолтная экспозиция 0.75.
+- **16-битная высота была сломана** — значения не масштабировались в 16-битный диапазон, из-за чего normal/AO/edge считались почти от чёрной карты.
+- **CLIP-токенайзер без `transformers`** — зависимости не было в `requirements.txt`, автоопределение материала падало на чистой установке. Теперь в комплекте свой BPE-токенайзер (id совпадают с HuggingFace CLIP на всех 267 промптах).
+- **16-битный экспорт для движков** — использовался `cv2.imwrite`, который ломается на китайских именах файлов.
+- **Алиасинг в soap-фильтре** — мог вернуть тот же объект PIL, который получил.
+- **Автоопределение языка при первом запуске** — дефолт `ru` в настройках перебивал системный язык.
+- **Версия в About** берётся из `config.py`, а не хардкодится.
 
-### Добавлено
-- **HiDPI / 4K авто-масштаб UI** — читает системный DPI через Windows API, ставит `page.window.scale`. `SetProcessDpiAwareness` вызывается до `ft.run()`.
-- **Вьюер: поддержка Normal map** — TBN-матрица, двусторонние нормали.
-- **Вьюер: поддержка AO** — ambient occlusion множится на IBL ambient.
-- **Вьюер: поддержка Height map** — simple parallax offset со слайдером (0.0–3.0).
-- **Вьюер: китайский UI** — шрифт Microsoft YaHei, `zh` строки.
-- **Китайский инсталлер** — Inno Setup с `ChineseSimplified.isl`, авто-определение на китайской Windows.
+### Интерфейс
+- **Своя полоса заголовка** в цветах приложения: перетаскивание, двойной клик — развернуть, кнопки «свернуть / развернуть / закрыть» с подсветкой.
+- **Кэш вкладок** — переключение больше не пересобирает сотни контролов; общие прогресс-бары создаются один раз.
+- **Размер окна запоминается** между запусками.
+- **Локализация** — 30+ захардкоженных русских строк переведены на ключи; наборы RU/EN/ZH синхронизированы (по 311 ключей).
 
-### Изменено
-- `viewer.py` — новые CLI-флаги `--normal`, `--ao`, `--height`.
-- `ui/tab_pbr.py::pbr_open_viewer` — передача путей normal / ao / height во вьюер.
-
-## Previous — v1.7.6-beta
-
-### Китайская локализация
-- **Полный перевод UI на упрощённый китайский** (中文) — все кнопки, вкладки, хедер, диалоги и лог
-- **Сегментированный переключатель языка** в хедере — чипы `RU | EN | 中文`, активный подсвечен
-- **Автоопределение языка системы** при первом запуске — `ru` / `zh` / `en` из локали Windows
-- **Fallback на английский** при неизвестном языке в конфиге
-- **Китайский мануал** — полный HTML-гайд теперь на RU / EN / 中文
-- **Шрифт NotoSansSC** встроен для корректного отображения CJK, с fallback на системный
-
-### Фиксы батч-обработки
-- **Критичный фикс:** двойной клик по Batch / PBR Batch / Compress Batch больше не запускает параллельные процессы и не ломает файлы. Добавлены флаги `batch_running`, `compress_batch_running`, `pbr_batch_running`.
-- **Фикс утечки памяти:** пул воркеров вместо `asyncio.gather` — одновременно живёт N корутин, а не `len(files)`
-- **Фикс утечки памяти:** явное `del` + `gc.collect()` после каждого файла в блоке `finally`
-- **Фикс утечки памяти:** `LUTwithBGridModel` теперь singleton, грузится один раз за сессию, а не на каждый файл
-- **Оптимизация лог-панели:** больше нет полной перерисовки ListView на каждую строку — только добавление/удаление одного `ft.Text`
-- **Thread pool ограничен 4 воркерами** + `cv2.setNumThreads(1)` — CPU и RAM стабильны на больших батчах
-
-### Изменено
-- `config.py` очищен — мёртвое поле `"emoji"` убрано из `TEXTURE_PROFILES` и `PROFILE_CATEGORIES`
-- Все 50 пресетов и 7 категорий получили китайский перевод
-- Системные требования обновлены — 16 ГБ минимум, 32 ГБ рекомендуется
+### Репозиторий
+- **Добавлен `.gitignore`** — сборка, веса моделей, кэши и файлы IDE не попадают в git.
+- **Удалён мусор** — `.bak`-копии, тестовые картинки, `FiveK_sRGB.pth`, пустые check-файлы.
 
 ---
+
+## Ранее: v1.7.6-beta
 
 ## Возможности
 
@@ -438,7 +418,6 @@ Albedolizer также доступен прямо внутри **Blender**, **U
 ### Встроенный 3D-вьюер
 - Просмотр PBR в реальном времени через OpenGL (`viewer.exe`)
 - **4 формы:** Sphere / Cylinder / Cube / Plane
-- **Поддержка Normal, AO и Height (parallax)** — полное PBR-превью материала
 - **Освещение как в Substance** — key + fill + rim, ACES tone mapping, слайдер экспозиции
 - **Панель тайлинга** — кнопки X/Y прямо в окне, масштаб от 1×1 до 16×16
 - Вращение ЛКМ, зум колесом
@@ -467,7 +446,6 @@ Albedolizer также доступен прямо внутри **Blender**, **U
 
 ### Интерфейс
 - Русский / English / 中文 с автоопределением системы
-- **HiDPI / 4K авто-масштаб** — UI масштабируется под системный DPI
 - Интерактивное превью с зумом (0.5x–8x)
 - **Глобальные хоткеи** — Ctrl+O, Ctrl+S, Ctrl+R, Ctrl+Z, Space, Enter
 - **Запоминается последняя открытая папка** между сессиями
@@ -479,7 +457,7 @@ Albedolizer также доступен прямо внутри **Blender**, **U
 
 ### Инсталлер (рекомендуется)
 
-1. Скачай `Albedolizer_Setup_v1.7.8.exe` из [последнего релиза](../../releases/latest)
+1. Скачай `Albedolizer_Setup_v1.7.9-beta.exe` из [последнего релиза](../../releases/latest)
 2. Запусти установщик — всё встанет в `Program Files\Albedolizer`
 3. Запускай из меню Пуск или ярлыка на рабочем столе
 
@@ -490,15 +468,15 @@ Albedolizer также доступен прямо внутри **Blender**, **U
 | Параметр | Минимум | Рекомендуется |
 |---|---|---|
 | **ОС** | Windows 10 (64-bit) | Windows 11 (64-bit) |
-| **ОЗУ** | 16 ГБ | 32 ГБ |
+| **ОЗУ** | 8 ГБ | 16 ГБ |
 | **CPU** | 4 ядра | 8+ ядер |
 | **GPU** | не требуется | NVIDIA для 3D-вьюера |
 | **Диск** | 2 ГБ свободно | SSD, 5+ ГБ |
 
 **Важно про память:**
-- **16 ГБ** — комфортная работа с текстурами до 4K, одиночная обработка.
-- **32 ГБ** — батч-обработка 8K-текстур, параллельные потоки, AI-модели.
-- **8 ГБ** — приложение запустится, но при обработке 4K/8K-текстур возможны зависания и ошибки `MemoryError`. Не рекомендуется.
+- **8 ГБ** — после переработки памяти в 1.7.9 комфортная одиночная работа с 4K.
+- **16 ГБ** — 8K-текстуры и пакетная обработка без свопа.
+- **32 ГБ** — батчи 8K с большим числом потоков и обеими AI-моделями.
 
 ### Из исходников
 
@@ -527,7 +505,7 @@ Albedolizer также доступен прямо внутри **Blender**, **U
 5. Опционально: **Metal** → **By color** → ткни в Albedo
 6. **Generate** → 7 карт
 7. Переключайся между картами — правая панель меняется под карту
-8. **3D Preview** — открывает OpenGL-вьюер с Normal, AO и Height (параллакс)
+8. **3D Preview** — открывает OpenGL-вьюер
 9. **Save all** — создастся папка `<имя>_pbr/`
 
 ### Экспорт для движков
@@ -577,7 +555,7 @@ Albedolizer также доступен прямо внутри **Blender**, **U
 - **[OpenCV](https://opencv.org/)** — Sobel-фильтры, HSV-манипуляции
 - **[Moderngl](https://moderngl.readthedocs.io/)** + **[GLFW](https://www.glfw.org/)** + **[imgui-bundle](https://pypi.org/project/imgui-bundle/)** — 3D-вьюер с внутриоконными контролами
 - **[ONNX Runtime](https://onnxruntime.ai/)** — инференс CLIP и LUTwithBGrid
-- **[Transformers](https://huggingface.co/docs/transformers/)** + **[Tokenizers](https://huggingface.co/docs/tokenizers/)** — CLIP-токенайзер
+- **Свой CLIP BPE-токенайзер** — без зависимости от `transformers`
 - **Autolevels** (XCiT-tiny) — AI-модель цветокоррекции
 
 ---
@@ -602,5 +580,5 @@ MIT — используйте свободно, в том числе в ком�
 ---
 
 **Автор:** INV.LVL  
-**Версия:** 1.7.8 
+**Версия:** 1.7.9-beta  
 **Дата:** 2026

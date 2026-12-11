@@ -1,8 +1,9 @@
 """
-ui/header.py — верхняя панель (хедер).
+ui/header.py — верхняя панель (хедер) + кастомный титлбар окна.
 
 Лого + версия + subtitle слева. Simple/Advanced, тема, язык, инфо справа.
-Все кнопки с Lucide-иконками.
+Сверху — своя полоса заголовка в цветах темы: перетаскивание за неё,
+кнопки «свернуть / развернуть / закрыть».
 """
 
 import flet as ft
@@ -21,7 +22,7 @@ class Header:
         S           — состояние
         t           — перевод
         theme       — цвета
-        version     — '1.7.8'
+        version     — '1.7.9'
         on_toggle_mode  — callback() — переключить Simple/Advanced
         on_toggle_theme — callback() — переключить тему
         on_toggle_lang  — callback() — циклическое переключение языка (fallback)
@@ -43,39 +44,136 @@ class Header:
         self.on_toggle_lang = on_toggle_lang
         self.on_open_info = on_open_info
         self.on_set_lang = on_set_lang or (lambda code: None)
+        self._max_btn_icon = None
 
     def build(self) -> ft.Container:
         th = self.theme
         S = self.S
+
+        return ft.Container(
+            content=ft.Column([
+                self.build_title_bar(),
+                self._build_main_row(),
+            ], spacing=0),
+            bgcolor=th["panel"],
+        )
+
+    # ═══════════════════════════════════════════════════════════
+    #  КАСТОМНЫЙ ТИТЛБАР
+    # ═══════════════════════════════════════════════════════════
+    def build_title_bar(self) -> ft.Container:
+        """
+        Полоса заголовка в стиле приложения вместо стандартной виндовой.
+        Тянется мышью, двойной клик — развернуть.
+        """
+        th = self.theme
+        page = self.page
+
+        def _minimize(e=None):
+            page.window.minimized = True
+
+        self._max_btn_icon = img_icon("square", th["fg2"], 13)
+
+        def _maximize(e=None):
+            page.window.maximized = not page.window.maximized
+            self._refresh_max_icon(self._max_btn_icon)
+
+        def _close(e=None):
+            page.window.close()
+
+        left = ft.Row([
+            ft.Container(
+                content=ft.Text("A", size=11, color=th["accent"],
+                                font_family=FONT, weight=ft.FontWeight.BOLD),
+                width=18, height=18, border_radius=5,
+                bgcolor=th["card"], alignment=ft.Alignment.CENTER,
+            ),
+            ft.Text(f"Albedolizer  v{self.version}", size=11,
+                    color=th["fg2"], font_family=FONT,
+                    weight=ft.FontWeight.W_500),
+        ], spacing=8, vertical_alignment=ft.CrossAxisAlignment.CENTER)
+
+        drag = ft.WindowDragArea(
+            content=ft.Container(
+                content=left,
+                expand=True,
+                padding=ft.Padding.only(left=14, right=10),
+                alignment=ft.Alignment.CENTER_LEFT,
+            ),
+            maximizable=True,
+            expand=True,
+        )
+
+        self._max_btn_icon = img_icon("square", th["fg2"], 13)
+
+        def _ctrl(icon_name, on_click, hover_bg, image=None):
+            icon = image if image is not None else img_icon(icon_name, th["fg2"], 13)
+            return ft.Container(
+                content=icon,
+                width=44, height=32,
+                alignment=ft.Alignment.CENTER,
+                bgcolor="transparent",
+                ink=True,
+                on_click=on_click,
+                on_hover=lambda e, hb=hover_bg: self._hover(e, hb),
+            )
+
+        controls = ft.Row([
+            _ctrl("minus", _minimize, th["card"]),
+            _ctrl("square", _maximize, th["card"], image=self._max_btn_icon),
+            _ctrl("x", _close, th["danger"]),
+        ], spacing=0, tight=True)
+
+        return ft.Container(
+            content=ft.Row([drag, controls], spacing=0),
+            height=32,
+            bgcolor=th["bg"],
+            border=ft.Border.only(bottom=ft.BorderSide(1, th["card"])),
+        )
+
+    def _hover(self, e, color):
+        try:
+            e.control.bgcolor = color if e.data == "true" else "transparent"
+            e.control.update()
+        except Exception:
+            pass
+
+    def _refresh_max_icon(self, icon):
+        """Меняет иконку свернуть/развернуть (без полной перерисовки)."""
+        try:
+            maximized = bool(self.page.window.maximized)
+            name = "copy" if maximized else "square"
+            icon.src = img_icon(name, self.theme["fg2"], 13).src
+            icon.update()
+        except Exception:
+            pass
+
+    # ═══════════════════════════════════════════════════════════
+    #  ОСНОВНАЯ ПАНЕЛЬ
+    # ═══════════════════════════════════════════════════════════
+    def _build_main_row(self) -> ft.Container:
+        th = self.theme
+        S = self.S
         is_simple = S["ui_mode"] == "simple"
 
-        # Левая часть — лого + версия + subtitle
+        # Левая часть — лого + subtitle (версия теперь в титлбаре)
         left = ft.Column([
-            ft.Row([
-                ft.Text("Albedolizer", size=20,
-                        weight=ft.FontWeight.BOLD,
-                        color=th["accent"], font_family=FONT),
-                ft.Container(
-                    content=ft.Text(f"v{self.version}", size=10,
-                                    color=th["fg2"], font_family=FONT,
-                                    weight=ft.FontWeight.W_600),
-                    bgcolor=th["card"], border_radius=6,
-                    padding=ft.Padding.symmetric(vertical=2, horizontal=8),
-                ),
-            ], spacing=8, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+            ft.Text("Albedolizer", size=20,
+                    weight=ft.FontWeight.BOLD,
+                    color=th["accent"], font_family=FONT),
             ft.Text(self.t("subtitle"), size=11, color=th["fg2"],
                     font_family=FONT),
         ], spacing=2)
 
         # Кнопки справа
         mode_label = (self.t("mode_btn_advanced") if is_simple
-                       else self.t("mode_btn_simple"))
+                      else self.t("mode_btn_simple"))
         mode_btn = self._icon_text_btn(
             "settings", mode_label, self.on_toggle_mode)
 
         theme_icon = "sun" if S["theme"] == "dark" else "moon"
         theme_btn = self._icon_only_btn(
-            theme_icon, self.on_toggle_theme, tooltip="Toggle theme")
+            theme_icon, self.on_toggle_theme, tooltip=self.t("tooltip_theme"))
 
         lang_switch = self._build_lang_switch()
 
@@ -98,7 +196,7 @@ class Header:
                 ft.Container(expand=True),
                 right,
             ], vertical_alignment=ft.CrossAxisAlignment.CENTER),
-            padding=ft.Padding.symmetric(vertical=14, horizontal=24),
+            padding=ft.Padding.only(left=24, right=24, top=8, bottom=12),
             bgcolor=th["panel"],
         )
 

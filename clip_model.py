@@ -1,12 +1,41 @@
 """
 clip_model.py — классификатор материалов через CLIP (ONNX).
 Использует OpenAI CLIP ViT-B/32 + zero-shot classification.
+
+Токенайзер — свой (clip_tokenizer.py), без зависимости от transformers:
+id совпадают с HuggingFace CLIPTokenizer, а вес установки меньше на десятки МБ.
 """
 import sys
 import os
 import numpy as np
 import onnxruntime as ort
 from PIL import Image
+
+from clip_tokenizer import CLIPTokenizer
+
+
+def _session_options():
+    """ONNX-сессии без арены памяти: 174 МБ моделей не разрастаются вдвое."""
+    so = ort.SessionOptions()
+    so.enable_cpu_mem_arena = False
+    so.enable_mem_pattern = False
+    so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    return so
+
+
+def _find_tokenizer_dir():
+    """Папка clip_tokenizer рядом с exe / в _MEIPASS / рядом с исходниками."""
+    import os as _os
+    if getattr(sys, "frozen", False):
+        exe_dir = _os.path.dirname(sys.executable)
+        meipass = getattr(sys, "_MEIPASS", None)
+        if _os.path.isdir(_os.path.join(exe_dir, "clip_tokenizer")):
+            return _os.path.join(exe_dir, "clip_tokenizer")
+        if meipass and _os.path.isdir(_os.path.join(meipass, "clip_tokenizer")):
+            return _os.path.join(meipass, "clip_tokenizer")
+        return _os.path.join(exe_dir, "clip_tokenizer")
+    return _os.path.join(_os.path.dirname(_os.path.abspath(__file__)),
+                         "clip_tokenizer")
 
 
 # ═══════════════════════════════════════════════════════════
@@ -413,31 +442,18 @@ class CLIPMaterialClassifier:
             return False
         
         try:
-            # ONNX сессии
+            # ONNX сессии (без арены памяти — она держит сотни МБ)
             self._vision_session = ort.InferenceSession(
-                vision_path, providers=['CPUExecutionProvider']
+                vision_path, sess_options=_session_options(),
+                providers=['CPUExecutionProvider']
             )
             self._text_session = ort.InferenceSession(
-                text_path, providers=['CPUExecutionProvider']
+                text_path, sess_options=_session_options(),
+                providers=['CPUExecutionProvider']
             )
-            
-            # Токенайзер CLIP — локальный (рядом с exe)
-            from transformers import CLIPTokenizer
-            import os as _os
-            if getattr(sys, 'frozen', False):
-                # В exe-режиме ищем СНАЧАЛА рядом с exe, потом в _MEIPASS
-                _exe_dir = _os.path.dirname(sys.executable)
-                _meipass = getattr(sys, '_MEIPASS', None)
-                if _os.path.exists(_os.path.join(_exe_dir, "clip_tokenizer")):
-                    _base = _exe_dir
-                elif _meipass and _os.path.exists(_os.path.join(_meipass, "clip_tokenizer")):
-                    _base = _meipass
-                else:
-                    _base = _exe_dir  # fallback
-            else:
-                _base = _os.path.dirname(_os.path.abspath(__file__))
-            _tok_dir = _os.path.join(_base, "clip_tokenizer")
-            self._tokenizer = CLIPTokenizer.from_pretrained(_tok_dir)
+
+            # Токенайзер CLIP — свой, без transformers
+            self._tokenizer = CLIPTokenizer(_find_tokenizer_dir())
             
             # Собираем все промпты плоским списком
             self._class_keys = list(CLASS_PROMPTS.keys())
@@ -448,19 +464,17 @@ class CLIPMaterialClassifier:
                 prompts_per_class.append(len(prompts))
                 all_prompts.extend(prompts)
             
-            # Токенизация
-            text_inputs = self._tokenizer(
-                all_prompts,
-                padding="max_length",
-                max_length=77,
-                truncation=True,
-                return_tensors="np"
-            )
+            # Токенизация (наш токенайзер: паддинг до 77 + attention mask)
+            ids, mask = self._tokenizer.encode_batch(all_prompts)
+            text_inputs = {
+                "input_ids": np.asarray(ids, dtype=np.int64),
+                "attention_mask": np.asarray(mask, dtype=np.int64),
+            }
             
             # Text embeddings
             text_embeds = self._text_session.run(None, {
-                "input_ids": text_inputs["input_ids"].astype(np.int64),
-                "attention_mask": text_inputs["attention_mask"].astype(np.int64),
+                "input_ids": text_inputs["input_ids"],
+                "attention_mask": text_inputs["attention_mask"],
             })[0]
             
             # Нормализация
@@ -481,10 +495,18 @@ class CLIPMaterialClassifier:
         except Exception as e:
             print(f"⚠ CLIP load error: {e}")
             self._vision_session = None
+            self._text_session = None
             return False
     
     def is_loaded(self):
         return self._vision_session is not None
+
+    def release(self):
+        """Выгружает сессии: 174 МБ моделей возвращаются ОС."""
+        self._vision_session = None
+        self._text_session = None
+        self._text_embeds = None
+        self._tokenizer = None
     
     def classify(self, pil):
         """

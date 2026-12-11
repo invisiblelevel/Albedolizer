@@ -42,7 +42,7 @@ class BatchTab:
         ], spacing=6)
         info_card = ft.Container(
             content=ft.Column([
-                ft.Text("AI-коррекция папки", size=10,
+                ft.Text(self.t("log_batch_ai_folder"), size=10,
                         weight=ft.FontWeight.BOLD,
                         color=th["fg3"], font_family=FONT),
                 ft.Container(height=6),
@@ -143,7 +143,7 @@ class BatchTab:
                 ft.Container(height=14),
                 divider(th["fg3"]),
                 ft.Container(height=10),
-                section_title("Рекурсия", th["fg3"]),
+                section_title(self.t("recursive_short"), th["fg3"]),
                 ft.Container(height=6),
                 ft.Checkbox(
                     label=self.t("recursive_label"),
@@ -181,14 +181,13 @@ class BatchTab:
             recursive = self.S.get("batch_recursive", False)
             files = self._collect_files(folder, exts, recursive)
             if len(files) > 10000:
-                log(self.S, f"❌ Слишком много файлов: {len(files)}. "
-                           "Выбери другую папку.",
+                log(self.S, self.t("log_too_many_files").format(n=len(files))
+                           + " " + self.t("log_choose_other_folder"),
                     color=th["danger"], fg2=th["fg2"])
                 self.page.update()
                 return
             if len(files) > 5000:
-                log(self.S, f"⚠ Найдено {len(files)} файлов. "
-                           "Это может занять много времени.",
+                log(self.S, self.t("log_may_take_long").format(n=len(files)),
                     color=th["warn"], fg2=th["fg2"])
             self.S["batch_files"] = files
             self.S["batch_base_dir"] = folder

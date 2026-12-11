@@ -1,5 +1,20 @@
 # -*- mode: python ; coding: utf-8 -*-
+"""
+Albedolizer.spec — PyInstaller onefile-сборка GUI-приложения.
 
+Собирает dist/Albedolizer.exe. Модели, viewer.exe, шрифт и прочие ассеты
+рядом с exe раскладывает build_release.ps1 (они не вшиваются в exe).
+"""
+
+import os
+import re
+
+# Версия берётся из config.py, чтобы не расходилась со сборкой
+_cfg_path = os.path.join(SPECPATH, "config.py")
+_cfg_src = open(_cfg_path, encoding="utf-8").read()
+APP_VERSION = re.search(r'APP_VERSION\s*=\s*"([^"]+)"', _cfg_src).group(1)
+_ver = APP_VERSION.split(".")
+VERSION_TUPLE = (int(_ver[0]), int(_ver[1]), int(_ver[2]), 0)
 
 a = Analysis(
     ['main.py'],
@@ -12,7 +27,7 @@ a = Analysis(
         'onnxruntime',
         'lut_model',
         'clip_model',
-        'tokenizers',
+        'clip_tokenizer',
     ],
     hookspath=[],
     hooksconfig={},
@@ -22,6 +37,9 @@ a = Analysis(
         'torch', 'torchvision', 'torchaudio',
         'tensorflow', 'keras',
         'sklearn', 'scipy', 'pandas', 'matplotlib',
+        # Токенайзер CLIP теперь свой — transformers не нужен
+        'transformers', 'tokenizers', 'sentencepiece',
+        'huggingface_hub', 'safetensors',
         # Jupyter / IPython
         'IPython', 'jupyter', 'notebook',
         # GUI-тулкиты
@@ -46,7 +64,7 @@ _exclude_bins = [
     "opencv_videoio_ffmpeg",
 ]
 a.binaries = [x for x in a.binaries if not any(p in x[0].lower() for p in _exclude_bins)]
-a.datas    = [x for x in a.datas    if not any(p in x[0].lower() for p in _exclude_bins)]
+a.datas = [x for x in a.datas if not any(p in x[0].lower() for p in _exclude_bins)]
 
 pyz = PYZ(a.pure)
 
@@ -70,4 +88,5 @@ exe = EXE(
     codesign_identity=None,
     entitlements_file=None,
     icon=['icon.ico'],
+    version=os.path.join(SPECPATH, 'version_info.txt'),
 )

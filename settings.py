@@ -23,7 +23,7 @@ SETTINGS_FILE = os.path.join(get_settings_dir(), "config.json")
 
 
 DEFAULT_SETTINGS = {
-    "lang": "ru",
+    "lang": "",          # пусто → язык определяется по системе
     "theme": "dark",
     "ui_mode": "simple",
     "profile": "metal",

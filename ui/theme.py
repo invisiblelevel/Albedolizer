@@ -216,6 +216,39 @@ def section_title(text: str, fg3: str = "#5f6368") -> ft.Text:
                    color=fg3, font_family=FONT)
 
 
+def collapsible(title: str, content: list, th: dict,
+                expanded: bool = False) -> ft.Column:
+    """
+    Сворачиваемый блок: заголовок со стрелкой + содержимое.
+
+    Нужен, чтобы правые панели не превращались в простыню из слайдеров:
+    по умолчанию открыто только главное, тонкая настройка спрятана.
+    """
+    body = ft.Column(content, spacing=2, visible=expanded)
+    arrow = ft.Text("▾" if expanded else "▸", size=11, color=th["fg3"],
+                    font_family=FONT)
+    header = ft.Row([
+        arrow,
+        ft.Text(title, size=10, weight=ft.FontWeight.BOLD,
+                 color=th["fg3"], font_family=FONT),
+    ], spacing=6, vertical_alignment=ft.CrossAxisAlignment.CENTER)
+
+    box = ft.Column([header, body], spacing=4)
+
+    def _toggle(e):
+        body.visible = not body.visible
+        arrow.value = "▾" if body.visible else "▸"
+        try:
+            box.update()
+        except Exception:
+            pass
+
+    clickable = ft.Container(content=header, ink=False, on_click=_toggle,
+                             padding=ft.Padding.symmetric(vertical=4))
+    box.controls[0] = clickable
+    return box
+
+
 def divider(fg3: str = "#5f6368") -> ft.Divider:
     return ft.Divider(color=fg3, height=1)
 

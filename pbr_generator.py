@@ -1,285 +1,543 @@
 """
-PBR Generator — генерация PBR-карт из Albedo.
-Внутренняя обработка во float32 (0.0–1.0) для сохранения точности.
-Возвращает numpy arrays float32. Сохранение — через save_pbr_map.
+pbr_generator.py — генерация PBR-карт из Albedo.
+
+Внутренняя обработка идёт полосами (bands) в 8/16-битных буферах:
+пиковая память зависит от размера полосы, а не от размера текстуры,
+поэтому 8K-текстуры больше не занимают 5-8 ГБ.
+
+Наружу карты отдаются как uint8 (8 бит) или uint16 (16 бит).
+Сохранение — через save_pbr_map (Unicode-safe, без лишних копий).
 """
+
+import struct
+import zlib
+import math
 
 import numpy as np
 import cv2
 from PIL import Image, ImageFilter
 
-
-def _to_luminance(pil):
-    """PIL RGB → float32 2D (0.0-1.0)."""
-    arr = np.array(pil.convert("RGB")).astype(np.float32) / 255.0
-    lum = 0.2126 * arr[:, :, 0] + 0.7152 * arr[:, :, 1] + 0.0722 * arr[:, :, 2]
-    return lum.astype(np.float32)
+# Высота полосы обработки. 512 строк даёт хороший баланс
+# между пиковой памятью и накладными расходами на halo.
+BAND = 512
 
 
-def _pil_to_float(pil):
-    """PIL → float32 без потери точности."""
-    return np.array(pil.convert("RGB")).astype(np.float32) / 255.0
+# ═══════════════════════════════════════════════════════════
+#  ПРИВЕДЕНИЕ ТИПОВ
+# ═══════════════════════════════════════════════════════════
+
+def to_u8(arr) -> np.ndarray:
+    """Любой массив (float 0-1 / uint8 / uint16) → uint8."""
+    if arr.dtype == np.uint8:
+        return arr
+    if arr.dtype == np.uint16:
+        return (arr >> 8).astype(np.uint8)
+    f = np.asarray(arr, dtype=np.float32)
+    return np.clip(f * 255.0 + 0.5, 0, 255).astype(np.uint8)
 
 
-def _blur_float(arr, radius):
-    """Гауссовое размытие float32 массива через PIL."""
-    u8 = (np.clip(arr, 0, 1) * 255).astype(np.uint8)
-    blurred = Image.fromarray(u8, mode="L").filter(ImageFilter.GaussianBlur(radius=radius))
-    return np.array(blurred).astype(np.float32) / 255.0
+def to_u16(arr) -> np.ndarray:
+    """Любой массив (float 0-1 / uint8 / uint16) → uint16."""
+    if arr.dtype == np.uint16:
+        return arr
+    if arr.dtype == np.uint8:
+        return (arr.astype(np.uint16) * 257)
+    f = np.asarray(arr, dtype=np.float32)
+    return np.clip(f * 65535.0 + 0.5, 0, 65535).astype(np.uint16)
 
 
-def generate_height(albedo_pil, blur=2.0, contrast=1.0, invert=False):
-    """float32 2D 0-1."""
-    lum = _to_luminance(albedo_pil)
+def to_float(arr) -> np.ndarray:
+    """Любой массив → float32 0..1 (для внешних потребителей)."""
+    if arr.dtype == np.uint8:
+        return arr.astype(np.float32) / 255.0
+    if arr.dtype == np.uint16:
+        return arr.astype(np.float32) / 65535.0
+    return np.clip(np.asarray(arr, dtype=np.float32), 0.0, 1.0)
 
-    if blur > 0:
-        lum = _blur_float(lum, blur)
 
-    if contrast != 1.0:
-        mean = float(lum.mean())
-        lum = mean + (lum - mean) * contrast
+def _as_rgb_u8(pil) -> np.ndarray:
+    """PIL / ndarray → uint8 (H, W, 3). Не делает лишних копий."""
+    if isinstance(pil, np.ndarray):
+        arr = to_u8(pil)
+        if arr.ndim == 2:
+            return np.stack([arr, arr, arr], axis=2)
+        return np.ascontiguousarray(arr[:, :, :3])
+    return np.asarray(pil.convert("RGB"), dtype=np.uint8)
 
-    if invert:
-        lum = 1.0 - lum
 
-    return np.clip(lum, 0, 1).astype(np.float32)
+def _bands(h, band=BAND):
+    for y0 in range(0, h, band):
+        yield y0, min(h, y0 + band)
 
+
+# ═══════════════════════════════════════════════════════════
+#  ПОЛОСОВЫЕ ПРИМИТИВЫ
+# ═══════════════════════════════════════════════════════════
+
+def _blur_u8(img, radius, band=BAND):
+    """PIL-размытие uint8 с перекрытием полос (halo)."""
+    if radius is None or radius <= 0:
+        return img.copy()
+    h = img.shape[0]
+    halo = int(math.ceil(radius * 3)) + 3
+    out = np.empty_like(img)
+    for y0, y1 in _bands(h, band):
+        t = max(0, y0 - halo)
+        b = min(h, y1 + halo)
+        part = Image.fromarray(img[t:b], "L").filter(
+            ImageFilter.GaussianBlur(radius))
+        out[y0:y1] = np.asarray(part)[y0 - t: y0 - t + (y1 - y0)]
+    return out
+
+
+def _blur_float_banded(f32, radius, band=BAND):
+    """Копия старого _blur_float, но полосами: квантует в u8, как раньше."""
+    if radius is None or radius <= 0:
+        return f32.copy()
+    u8 = (np.clip(f32, 0.0, 1.0) * 255.0).astype(np.uint8)
+    blurred = _blur_u8(u8, radius, band)
+    return blurred.astype(np.float32) / 255.0
+
+
+def _height_u8_exact(height_arr, band=BAND):
+    """height (uint8/uint16/float) → uint8 ровно как floor(h*255)."""
+    a = np.asarray(height_arr)
+    if a.dtype == np.uint8:
+        return a
+    out = np.empty(a.shape[:2], np.uint8)
+    if a.dtype == np.uint16:
+        for y0, y1 in _bands(a.shape[0], band):
+            out[y0:y1] = (a[y0:y1].astype(np.uint32) * 255 // 65535
+                          ).astype(np.uint8)
+    else:
+        for y0, y1 in _bands(a.shape[0], band):
+            out[y0:y1] = (np.clip(a[y0:y1], 0.0, 1.0) * 255.0
+                          ).astype(np.uint8)
+    return out
+
+
+def _lum_u8(rgb, band=BAND):
+    """Rec.709 яркость в uint8 (truncation — как в старом float-пайплайне)."""
+    h, w = rgb.shape[:2]
+    out = np.empty((h, w), np.uint8)
+    for y0, y1 in _bands(h, band):
+        f = rgb[y0:y1].astype(np.float32)
+        lum = 0.2126 * f[:, :, 0] + 0.7152 * f[:, :, 1] + 0.0722 * f[:, :, 2]
+        out[y0:y1] = np.clip(lum, 0, 255).astype(np.uint8)
+    return out
+
+
+def _lum_float_banded(rgb, band=BAND):
+    """Rec.709 яркость как float32 0..1 (полный массив)."""
+    h, w = rgb.shape[:2]
+    out = np.empty((h, w), np.float32)
+    for y0, y1 in _bands(h, band):
+        f = rgb[y0:y1].astype(np.float32) * (1.0 / 255.0)
+        out[y0:y1] = (0.2126 * f[:, :, 0] + 0.7152 * f[:, :, 1]
+                      + 0.0722 * f[:, :, 2])
+    return out
+
+
+# ═══════════════════════════════════════════════════════════
+#  HEIGHT
+# ═══════════════════════════════════════════════════════════
+
+def generate_height(albedo_pil, blur=2.0, contrast=1.0, invert=False,
+                    dtype=np.uint8, band=BAND):
+    """Карта высот из яркости. Возвращает 2D массив dtype (uint8/uint16)."""
+    rgb = _as_rgb_u8(albedo_pil)
+    lum = _lum_u8(rgb, band)
+    work = _blur_u8(lum, blur, band) if blur and blur > 0 else lum
+
+    if contrast == 1.0 and not invert:
+        return to_dtype(work, dtype)
+
+    mean = float(work.mean())
+    out = np.empty(work.shape, dtype)
+    if dtype == np.uint16:
+        for y0, y1 in _bands(work.shape[0], band):
+            v = mean + (work[y0:y1].astype(np.float32) - mean) * contrast
+            np.clip(v, 0, 255, out=v)
+            if invert:
+                v = 255.0 - v
+            out[y0:y1] = (v * 257.0 + 0.5).astype(np.uint16)
+    else:
+        for y0, y1 in _bands(work.shape[0], band):
+            v = mean + (work[y0:y1].astype(np.float32) - mean) * contrast
+            np.clip(v, 0, 255, out=v)
+            if invert:
+                v = 255.0 - v
+            out[y0:y1] = (v + 0.5).astype(np.uint8)
+    return out
+
+
+# ═══════════════════════════════════════════════════════════
+#  NORMAL
+# ═══════════════════════════════════════════════════════════
 
 def generate_normal(height_arr, strength=1.0, smooth=1.5, clamp=3.0,
-                     high_pass_radius=40, threshold=0.05):
-    """height_arr: float32 2D 0-1. Возвращает float32 3D (H,W,3) 0-1."""
-    if smooth > 0:
-        h = _blur_float(height_arr, smooth)
+                    high_pass_radius=40, threshold=0.05,
+                    dtype=np.uint8, band=BAND):
+    """Normal map из height. height_arr — 2D float/uint8/uint16."""
+    H, W = np.asarray(height_arr).shape[:2]
+    maxval = 65535.0 if dtype == np.uint16 else 255.0
+
+    # Цепочка размытий — в uint8 (как в старом _blur_float), но без
+    # материализации двух float32-копий всего кадра.
+    h8 = _height_u8_exact(height_arr, band)
+    work = _blur_u8(h8, smooth, band) if smooth and smooth > 0 else h8
+
+    if high_pass_radius and high_pass_radius > 0:
+        blurred = _blur_u8(work, high_pass_radius, band)
+        gmin, gmax = np.inf, -np.inf
+        for y0, y1 in _bands(H, band):
+            d = (work[y0:y1].astype(np.int16)
+                 - blurred[y0:y1].astype(np.int16))
+            gmin = min(gmin, float(d.min()))
+            gmax = max(gmax, float(d.max()))
+        rng = (gmax - gmin) if (gmax - gmin) > 1e-8 else 1.0
     else:
-        h = height_arr.copy()
+        blurred, gmin, rng = None, 0.0, 1.0
 
-    if high_pass_radius > 0:
-        blurred = _blur_float(h, high_pass_radius)
-        h = h - blurred
-        h = h - h.min()
-        if h.max() > 1e-8:
-            h = h / h.max()
+    out = np.empty((H, W, 3), dtype)
+    koef = strength * 8.0
+    tv = threshold * 8.0
 
-    hp = np.pad(h, 1, mode='edge')
+    for y0, y1 in _bands(H, band):
+        t = max(0, y0 - 1)
+        b = min(H, y1 + 1)
+        if blurred is None:
+            nb = work[t:b].astype(np.float32) * (1.0 / 255.0)
+        else:
+            nb = (work[t:b].astype(np.float32)
+                  - blurred[t:b].astype(np.float32) - gmin) / rng
+        if t == y0:
+            nb = np.vstack([nb[:1], nb])
+        if b == y1:
+            nb = np.vstack([nb, nb[-1:]])
+        bp = np.pad(nb, ((0, 0), (1, 1)), mode="edge")
 
-    a = hp[0:-2, 0:-2]
-    b = hp[0:-2, 1:-1]
-    c = hp[0:-2, 2:  ]
-    d = hp[1:-1, 0:-2]
-    f = hp[1:-1, 2:  ]
-    g = hp[2:  , 0:-2]
-    hh = hp[2:  , 1:-1]
-    i = hp[2:  , 2:  ]
+        a = bp[0:-2, 0:-2]
+        bb = bp[0:-2, 1:-1]
+        c = bp[0:-2, 2:]
+        d = bp[1:-1, 0:-2]
+        f = bp[1:-1, 2:]
+        g = bp[2:, 0:-2]
+        hh = bp[2:, 1:-1]
+        i = bp[2:, 2:]
 
-    dx = (c + 2*f + i) - (a + 2*d + g)
-    dy = (g + 2*hh + i) - (a + 2*b + c)
+        dx = (c + 2 * f + i) - (a + 2 * d + g)
+        dy = (g + 2 * hh + i) - (a + 2 * bb + c)
+        dx *= koef
+        dy *= -koef
 
-    dx *= strength * 8.0
-    dy *= -strength * 8.0
+        if threshold > 0:
+            dx = np.sign(dx) * np.maximum(0.0, np.abs(dx) - tv)
+            dy = np.sign(dy) * np.maximum(0.0, np.abs(dy) - tv)
+        np.clip(dx, -clamp, clamp, out=dx)
+        np.clip(dy, -clamp, clamp, out=dy)
 
-    if threshold > 0:
-        tv = threshold * 8.0
-        dx = np.sign(dx) * np.maximum(0, np.abs(dx) - tv)
-        dy = np.sign(dy) * np.maximum(0, np.abs(dy) - tv)
+        ln = np.sqrt(dx * dx + dy * dy + 1.0)
+        np.maximum(ln, 1e-8, out=ln)
+        dx /= ln
+        dy /= ln
+        dz = 1.0 / ln
 
-    dx = np.clip(dx, -clamp, clamp)
-    dy = np.clip(dy, -clamp, clamp)
-
-    dz = np.ones_like(dx)
-    length = np.sqrt(dx*dx + dy*dy + dz*dz)
-    length = np.maximum(length, 1e-8)
-    dx /= length
-    dy /= length
-    dz /= length
-
-    r = (dx * 0.5 + 0.5).astype(np.float32)
-    g = (dy * 0.5 + 0.5).astype(np.float32)
-    b = (dz * 0.5 + 0.5).astype(np.float32)
-
-    return np.stack([r, g, b], axis=2).astype(np.float32)
-
-
-def generate_ao(height_arr, radius=8, intensity=1.5, ao_range=50.0):
-    """float32 2D 0-1. ao_range — порог максимального AO (было магическое 50)."""
-    u8 = (np.clip(height_arr, 0, 1) * 255).astype(np.uint8)
-    blurred = Image.fromarray(u8, mode="L").filter(ImageFilter.GaussianBlur(radius=radius))
-    blurred_f = np.array(blurred).astype(np.float32)
-
-    h_f = height_arr * 255.0
-    diff = np.maximum(blurred_f - h_f, 0) * intensity
-    ao = 255.0 - np.clip(diff * 255.0 / ao_range, 0, 255)
-    return np.clip(ao / 255.0, 0, 1).astype(np.float32)
+        half = maxval * 0.5
+        out[y0:y1, :, 0] = (dx * half + half).astype(dtype)
+        out[y0:y1, :, 1] = (dy * half + half).astype(dtype)
+        out[y0:y1, :, 2] = (dz * half + half).astype(dtype)
+    return out
 
 
-def generate_roughness(albedo_pil, base=0.7, variation=0.3, blur=1.0):
-    """float32 2D 0-1."""
-    lum = _to_luminance(albedo_pil)
-    rough = base + (1.0 - lum - 0.5) * variation
-    rough = np.clip(rough, 0, 1)
+# ═══════════════════════════════════════════════════════════
+#  AO
+# ═══════════════════════════════════════════════════════════
 
-    if blur > 0:
-        rough = _blur_float(rough, blur)
+def generate_ao(height_arr, radius=8, intensity=1.5, ao_range=50.0,
+                dtype=np.uint8, band=BAND):
+    """Ambient occlusion из height."""
+    hsrc = np.asarray(height_arr)
+    H, W = hsrc.shape[:2]
+    h8 = _height_u8_exact(hsrc, band)
+    blurred = _blur_u8(h8, radius, band)
+    maxval = 65535.0 if dtype == np.uint16 else 255.0
+    out = np.empty((H, W), dtype)
 
-    return rough.astype(np.float32)
-    
+    for y0, y1 in _bands(H, band):
+        hb = _band_float_255(hsrc[y0:y1])
+        diff = np.maximum(blurred[y0:y1].astype(np.float32) - hb, 0.0) * intensity
+        ao = 255.0 - np.clip(diff * 255.0 / ao_range, 0, 255)
+        ao = ao / 255.0 * maxval
+        out[y0:y1] = np.clip(ao + 0.5, 0, maxval).astype(dtype)
+    return out
+
+
+def _band_float_255(band):
+    """Полоса height → float32 в шкале 0..255 (как старый float-пайплайн)."""
+    if band.dtype == np.uint8:
+        return band.astype(np.float32)
+    if band.dtype == np.uint16:
+        return band.astype(np.float32) * (255.0 / 65535.0)
+    return np.clip(band, 0.0, 1.0) * 255.0
+
+
+# ═══════════════════════════════════════════════════════════
+#  ROUGHNESS
+# ═══════════════════════════════════════════════════════════
+
+def generate_roughness(albedo_pil, base=0.7, variation=0.3, blur=1.0,
+                       dtype=np.uint8, band=BAND):
+    """Простая roughness из яркости."""
+    lum = _lum_float_banded(_as_rgb_u8(albedo_pil), band)
+    out = np.empty(lum.shape, np.float32)
+    maxval = 65535.0 if dtype == np.uint16 else 255.0
+    for y0, y1 in _bands(lum.shape[0], band):
+        r = base + (1.0 - lum[y0:y1] - 0.5) * variation
+        np.clip(r, 0.0, 1.0, out=r)
+        out[y0:y1] = r
+    if blur and blur > 0:
+        u8 = np.clip(out * 255.0 + 0.5, 0, 255).astype(np.uint8)
+        u8 = _blur_u8(u8, blur, band)
+        out = u8.astype(np.float32) / 255.0
+    return np.clip(out * maxval + 0.5, 0, maxval).astype(dtype)
+
+
 def generate_roughness_advanced(albedo_pil, base=0.7, variation=0.3,
-                                  detail=1.0, blur=1.0):
-    """
-    Multi-feature roughness: luminance + variance + edges + saturation.
-    
-    detail: 0.0 = только luminance (старый алгоритм), 
-            1.0 = полный multi-feature (новый).
-    """
-    arr = np.array(albedo_pil.convert("RGB")).astype(np.float32) / 255.0
-    h, w = arr.shape[:2]
+                                detail=1.0, blur=1.0,
+                                dtype=np.uint8, band=BAND):
+    """Multi-feature roughness: luminance + variance + edges + saturation."""
+    rgb = _as_rgb_u8(albedo_pil)
+    h, w = rgb.shape[:2]
+    maxval = 65535.0 if dtype == np.uint16 else 255.0
     k = max(5, int(min(h, w) * 0.02) | 1)
 
-    # Сигнал 1: inverted luminance
-    lum = _to_luminance(albedo_pil)
-    sig_lum = 1.0 - lum
+    def _lum_band(band_rgb):
+        f = band_rgb.astype(np.float32) * (1.0 / 255.0)
+        return 0.2126 * f[:, :, 0] + 0.7152 * f[:, :, 1] + 0.0722 * f[:, :, 2]
 
-    # Если detail=0 — работаем как старый алгоритм
+    hal = k // 2
+
+    # detail=0 → старое поведение
     if detail <= 0.01:
-        rough = base + (sig_lum - 0.5) * variation
-        rough = np.clip(rough, 0.0, 1.0)
-        if blur > 0:
-            rough = _blur_float(rough, blur)
-        return rough.astype(np.float32)
+        out = np.empty((h, w), np.float32)
+        for y0, y1 in _bands(h, band):
+            out[y0:y1] = base + ((1.0 - _lum_band(rgb[y0:y1])) - 0.5) * variation
+        np.clip(out, 0.0, 1.0, out=out)
+        if blur and blur > 0:
+            u8 = np.clip(out * 255.0 + 0.5, 0, 255).astype(np.uint8)
+            out = (_blur_u8(u8, blur, band).astype(np.float32) / 255.0)
+        return np.clip(out * maxval + 0.5, 0, maxval).astype(dtype)
 
-    # Сигнал 2: local variance
-    mean = cv2.blur(lum, (k, k))
-    sq_mean = cv2.blur(lum * lum, (k, k))
-    variance = np.maximum(sq_mean - mean * mean, 0)
-    sig_var = variance / (variance.max() + 1e-8)
+    # ─── проход 1: глобальные максимумы сигналов ───
+    vmax = emax = smax = 1e-8
+    for y0, y1 in _bands(h, band):
+        t = max(0, y0 - hal)
+        b = min(h, y1 + hal)
+        sl = _lum_band(rgb[t:b])
+        mean = cv2.blur(sl, (k, k))
+        sq = cv2.blur(sl * sl, (k, k))
+        var = np.maximum(sq - mean * mean, 0)
+        vmax = max(vmax, float(var.max()))
 
-    # Сигнал 3: edge density
-    gx = cv2.Sobel(lum, cv2.CV_32F, 1, 0, ksize=3)
-    gy = cv2.Sobel(lum, cv2.CV_32F, 0, 1, ksize=3)
-    edge_mag = np.sqrt(gx * gx + gy * gy)
-    edge_density = cv2.blur(edge_mag, (k, k))
-    sig_edge = edge_density / (edge_density.max() + 1e-8)
+        gx = cv2.Sobel(sl, cv2.CV_32F, 1, 0, ksize=3)
+        gy = cv2.Sobel(sl, cv2.CV_32F, 0, 1, ksize=3)
+        ed = cv2.blur(np.sqrt(gx * gx + gy * gy), (k, k))
+        emax = max(emax, float(ed.max()))
 
-    # Сигнал 4: saturation variance
-    hsv = cv2.cvtColor(arr, cv2.COLOR_RGB2HSV)
-    sat = hsv[:, :, 1].astype(np.float32)
-    sat_mean = cv2.blur(sat, (k, k))
-    sat_sq = cv2.blur(sat * sat, (k, k))
-    sat_var = np.maximum(sat_sq - sat_mean * sat_mean, 0)
-    sig_sat = sat_var / (sat_var.max() + 1e-8)
+        hsv = cv2.cvtColor(rgb[t:b], cv2.COLOR_RGB2HSV)
+        sat = hsv[:, :, 1].astype(np.float32)
+        sm = cv2.blur(sat, (k, k))
+        ssq = cv2.blur(sat * sat, (k, k))
+        svar = np.maximum(ssq - sm * sm, 0)
+        smax = max(smax, float(svar.max()))
 
-    # Веса для новых сигналов (luminance всегда 1 - detail)
-    # detail=1 → w_lum=0.40, w_var=0.30, w_edge=0.20, w_sat=0.10
-    # detail=0 → w_lum=1.0, остальные 0
-    w_lum  = 1.0 - detail * 0.60
-    w_var  = detail * 0.30
+    # ─── проход 2: combined (uint16 — вдвое дешевле float32) ───
+    combined = np.empty((h, w), np.uint16)
+    cmin, cmax = np.inf, -np.inf
+    w_lum = 1.0 - detail * 0.60
+    w_var = detail * 0.30
     w_edge = detail * 0.20
-    w_sat  = detail * 0.10
+    w_sat = detail * 0.10
 
-    combined = (w_lum  * sig_lum +
-                w_var  * sig_var +
-                w_edge * sig_edge +
-                w_sat  * sig_sat)
+    for y0, y1 in _bands(h, band):
+        t = max(0, y0 - hal)
+        b = min(h, y1 + hal)
+        sl = _lum_band(rgb[t:b])
+        o = slice(y0 - t, y0 - t + (y1 - y0))
 
-    # Нормализация combined в [0, 1]
-    cmin, cmax = combined.min(), combined.max()
-    if cmax - cmin > 1e-8:
-        combined = (combined - cmin) / (cmax - cmin)
+        mean = cv2.blur(sl, (k, k))
+        sq = cv2.blur(sl * sl, (k, k))
+        var = np.maximum(sq - mean * mean, 0)
+        gx = cv2.Sobel(sl, cv2.CV_32F, 1, 0, ksize=3)
+        gy = cv2.Sobel(sl, cv2.CV_32F, 0, 1, ksize=3)
+        ed = cv2.blur(np.sqrt(gx * gx + gy * gy), (k, k))
+        sat = cv2.cvtColor(rgb[t:b], cv2.COLOR_RGB2HSV)[:, :, 1].astype(np.float32)
+        sm = cv2.blur(sat, (k, k))
+        ssq = cv2.blur(sat * sat, (k, k))
+        svar = np.maximum(ssq - sm * sm, 0)
 
-    rough = base + (combined - 0.5) * variation
-    rough = np.clip(rough, 0.0, 1.0)
+        comb = (w_lum * (1.0 - sl) + w_var * (var / vmax)
+                + w_edge * (ed / emax) + w_sat * (svar / smax))
+        cmin = min(cmin, float(comb[o].min()))
+        cmax = max(cmax, float(comb[o].max()))
+        combined[y0:y1] = np.clip(comb[o] * 65535.0 + 0.5, 0,
+                                  65535).astype(np.uint16)
 
-    if blur > 0:
-        rough = _blur_float(rough, blur)
+    rng = (cmax - cmin) if (cmax - cmin) > 1e-8 else 1.0
+    out = np.empty((h, w), np.uint8)
+    for y0, y1 in _bands(h, band):
+        c = (combined[y0:y1].astype(np.float32) / 65535.0 - cmin) / rng
+        r = np.clip(base + (c - 0.5) * variation, 0.0, 1.0)
+        out[y0:y1] = (r * 255.0 + 0.5).astype(np.uint8)
+    del combined
 
-    return rough.astype(np.float32)
+    if blur and blur > 0:
+        out = _blur_u8(out, blur, band)
+    return np.clip(out.astype(np.float32) * (maxval / 255.0) + 0.5,
+                   0, maxval).astype(dtype)
 
 
-def generate_metallic(albedo_pil, mode="black"):
-    """float32 2D 0-1."""
-    w, h = albedo_pil.size
+# ═══════════════════════════════════════════════════════════
+#  METALLIC
+# ═══════════════════════════════════════════════════════════
+
+def generate_metallic(albedo_pil, mode="black", dtype=np.uint8):
+    """Metalness: black / white / auto."""
+    rgb = _as_rgb_u8(albedo_pil)
+    h, w = rgb.shape[:2]
+    maxval = 65535.0 if dtype == np.uint16 else 255.0
+
     if mode == "white":
-        return np.ones((h, w), dtype=np.float32)
-    elif mode == "auto":
-        arr = np.array(albedo_pil.convert("RGB")).astype(np.float32)
-        r, g, b = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
-        avg = (r + g + b) / 3
-        diff = np.abs(r - g) + np.abs(g - b) + np.abs(r - b)
-        mask = ((avg > 140) & (diff < 30)).astype(np.float32)
-        return mask
-    else:
-        return np.zeros((h, w), dtype=np.float32)
+        return np.full((h, w), maxval, dtype=dtype)
+    if mode == "auto":
+        out = np.empty((h, w), dtype)
+        for y0, y1 in _bands(h, BAND):
+            band = rgb[y0:y1]
+            r = band[:, :, 0].astype(np.int16)
+            g = band[:, :, 1].astype(np.int16)
+            b = band[:, :, 2].astype(np.int16)
+            avg = (r + g + b) / 3.0
+            diff = np.abs(r - g) + np.abs(g - b) + np.abs(r - b)
+            mask = ((avg > 140) & (diff < 30))
+            out[y0:y1] = (mask.astype(dtype) * maxval)
+        return out
+    return np.zeros((h, w), dtype=dtype)
 
 
-def extract_metallic_by_color(albedo_pil, target_rgb, tolerance=0.15, softness=0.05,
-                                negative_rgb=None, negative_tolerance=0.10):
-    """
-    Генерирует Metallic-маску по цветовой близости к target_rgb.
-    Если negative_rgb задан — исключает пиксели близкие к negative цвету.
-    
-    target_rgb: tuple (r, g, b) 0-255 — что считать металлом
-    tolerance: 0.0-1.0 — широта positive маски
-    softness: 0.0-1.0 — размытие границ
-    negative_rgb: tuple (r, g, b) 0-255 или None — что НЕ металл
-    negative_tolerance: широта negative маски
-    
-    Возвращает float32 2D 0-1.
-    """
-    arr = np.array(albedo_pil.convert("RGB"))
+def extract_metallic_by_color(albedo_pil, target_rgb, tolerance=0.15,
+                              softness=0.05, negative_rgb=None,
+                              negative_tolerance=0.10, dtype=np.uint8):
+    """Metallic-маска по цветовой близости в LAB (полосами)."""
+    rgb = _as_rgb_u8(albedo_pil)
+    h, w = rgb.shape[:2]
 
-    # LAB для лучшего цветового расстояния (uint8, 0-255)
-    lab = cv2.cvtColor(arr, cv2.COLOR_RGB2LAB).astype(np.float32)
-
-
-    def _rgb_to_lab(rgb):
-        if isinstance(rgb, np.ndarray):
-            rgb = tuple(rgb.flatten()[:3])
-        t = np.uint8([[[int(rgb[0]), int(rgb[1]), int(rgb[2])]]])
+    def _to_lab(px):
+        t = np.uint8([[[int(px[0]), int(px[1]), int(px[2])]]])
         return cv2.cvtColor(t, cv2.COLOR_RGB2LAB)[0, 0].astype(np.float32)
 
-    def _color_dist_mask(target_lab, tol):
+    target_lab = _to_lab(target_rgb)
+    neg_lab = _to_lab(negative_rgb) if negative_rgb is not None else None
+    tol = max(tolerance, 0.01)
+    neg_tol = max(negative_tolerance, 0.01)
+
+    out = np.empty((h, w), np.float32)
+    for y0, y1 in _bands(h, BAND):
+        lab = cv2.cvtColor(rgb[y0:y1], cv2.COLOR_RGB2LAB).astype(np.float32)
         diff = lab - target_lab
         dist = np.sqrt(np.sum(diff * diff, axis=2))
-        dist_norm = np.clip(dist / 200.0, 0.0, 1.0)
-        tol_ = max(tol, 0.01)
-        return np.clip(1.0 - dist_norm / tol_, 0.0, 1.0)
+        mask = np.clip(1.0 - np.clip(dist / 200.0, 0.0, 1.0) / tol, 0.0, 1.0)
+        if neg_lab is not None:
+            nd = lab - neg_lab
+            ndist = np.sqrt(np.sum(nd * nd, axis=2))
+            neg = np.clip(1.0 - np.clip(ndist / 200.0, 0.0, 1.0) / neg_tol,
+                          0.0, 1.0)
+            mask *= (1.0 - neg)
+        out[y0:y1] = mask
 
-    # Positive
-    target_lab = _rgb_to_lab(target_rgb)
-    mask = _color_dist_mask(target_lab, tolerance)
-
-    # Negative (вычитаем)
-    if negative_rgb is not None:
-        neg_lab = _rgb_to_lab(negative_rgb)
-        neg_mask = _color_dist_mask(neg_lab, negative_tolerance)
-        mask = mask * (1.0 - neg_mask)
-
-    # Softness
-    if softness > 0:
+    if softness and softness > 0:
         sigma = max(1.0, softness * 30.0)
-        mask = cv2.GaussianBlur(mask, (0, 0), sigmaX=sigma)
+        out = _blur_float_gauss(out, sigma)
 
-    return np.clip(mask, 0.0, 1.0).astype(np.float32)
+    maxval = 65535.0 if dtype == np.uint16 else 255.0
+    return np.clip(out * maxval + 0.5, 0, maxval).astype(dtype)
 
-def generate_edge(height_arr, blur=1.0, strength=1.0):
-    """float32 2D 0-1."""
-    if blur > 0:
-        arr = _blur_float(height_arr, blur)
-    else:
-        arr = height_arr.copy()
 
-    gx = cv2.Sobel(arr, cv2.CV_32F, 1, 0, ksize=3)
-    gy = cv2.Sobel(arr, cv2.CV_32F, 0, 1, ksize=3)
-    magnitude = np.sqrt(gx**2 + gy**2) * strength
+def _blur_float_gauss(f32, sigma, band=BAND):
+    """Гаусс float32 полосами (cv2, без квантования)."""
+    out = np.empty_like(f32)
+    halo = int(math.ceil(sigma * 3)) + 2
+    h = f32.shape[0]
+    for y0, y1 in _bands(h, band):
+        t = max(0, y0 - halo)
+        b = min(h, y1 + halo)
+        bl = cv2.GaussianBlur(f32[t:b], (0, 0), sigmaX=sigma)
+        out[y0:y1] = bl[y0 - t: y0 - t + (y1 - y0)]
+    return out
 
-    mx = float(magnitude.max())
-    if mx > 1e-8:
-        magnitude = magnitude / mx
-    return np.clip(magnitude, 0, 1).astype(np.float32)
 
+# ═══════════════════════════════════════════════════════════
+#  EDGE
+# ═══════════════════════════════════════════════════════════
+
+def generate_edge(height_arr, blur=1.0, strength=1.0,
+                  dtype=np.uint8, band=BAND):
+    """Карта граней (Sobel) из height."""
+    hgt = _height_u8_exact(height_arr, band)
+    h, w = hgt.shape
+    work = _blur_u8(hgt, blur, band) if blur and blur > 0 else hgt
+
+    mag = np.empty((h, w), np.float32)
+    mx = 1e-8
+    for y0, y1 in _bands(h, band):
+        t = max(0, y0 - 1)
+        b = min(h, y1 + 1)
+        nb = work[t:b].astype(np.float32) * (1.0 / 255.0)
+        if t == y0:
+            nb = np.vstack([nb[:1], nb])
+        if b == y1:
+            nb = np.vstack([nb, nb[-1:]])
+        bp = np.pad(nb, ((0, 0), (1, 1)), mode="edge")
+        gx = (bp[0:-2, 2:] + 2 * bp[1:-1, 2:] + bp[2:, 2:]) - \
+             (bp[0:-2, 0:-2] + 2 * bp[1:-1, 0:-2] + bp[2:, 0:-2])
+        gy = (bp[2:, 0:-2] + 2 * bp[2:, 1:-1] + bp[2:, 2:]) - \
+             (bp[0:-2, 0:-2] + 2 * bp[0:-2, 1:-1] + bp[0:-2, 2:])
+        m = np.sqrt(gx * gx + gy * gy) * strength
+        mag[y0:y1] = m
+        mx = max(mx, float(m.max()))
+
+    maxval = 65535.0 if dtype == np.uint16 else 255.0
+    out = np.empty((h, w), dtype)
+    for y0, y1 in _bands(h, band):
+        v = np.clip(mag[y0:y1] / mx, 0, 1) * maxval
+        out[y0:y1] = (v + 0.5).astype(dtype)
+    return out
+
+
+# ═══════════════════════════════════════════════════════════
+#  ORM
+# ═══════════════════════════════════════════════════════════
 
 def pack_orm(ao_arr, rough_arr, metal_arr):
-    """Все float32 2D. Возвращает float32 3D."""
-    return np.stack([ao_arr, rough_arr, metal_arr], axis=2).astype(np.float32)
+    """Собирает ORM. dtype — максимальный из входных (u16, если хоть один u16)."""
+    dtype = np.uint16 if any(a.dtype == np.uint16
+                             for a in (ao_arr, rough_arr, metal_arr)) \
+        else np.uint8
+    h, w = ao_arr.shape[:2]
+    out = np.empty((h, w, 3), dtype)
+    out[:, :, 0] = to_dtype(ao_arr, dtype)
+    out[:, :, 1] = to_dtype(rough_arr, dtype)
+    out[:, :, 2] = to_dtype(metal_arr, dtype)
+    return out
+
+
+def to_dtype(arr, dtype):
+    """Меняет битность без потери смысла значений."""
+    if arr.dtype == dtype:
+        return arr
+    if dtype == np.uint8:
+        return to_u8(arr)
+    return to_u16(arr)
 
 
 # ═══════════════════════════════════════════════════════════
@@ -287,36 +545,87 @@ def pack_orm(ao_arr, rough_arr, metal_arr):
 # ═══════════════════════════════════════════════════════════
 
 def to_preview_pil(arr):
-    """float32 2D/3D 0-1 → PIL Image uint8 для превью в UI."""
-    if arr.ndim == 2:
-        return Image.fromarray((np.clip(arr, 0, 1) * 255).astype(np.uint8), mode="L")
-    return Image.fromarray((np.clip(arr, 0, 1) * 255).astype(np.uint8), mode="RGB")
+    """uint8 / uint16 / float 0-1 → PIL (L или RGB) для превью."""
+    if isinstance(arr, Image.Image):
+        return arr
+    a = np.asarray(arr)
+    if a.ndim == 2:
+        return Image.fromarray(to_u8(a), mode="L")
+    return Image.fromarray(to_u8(a[:, :, :3]), mode="RGB")
+
+
+# ── потоковый PNG-писатель: без теневых копий на 400 МБ ──────
+def _png_chunk(fh, tag: bytes, data: bytes):
+    fh.write(struct.pack(">I", len(data)))
+    fh.write(tag)
+    fh.write(data)
+    fh.write(struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
+
+
+def write_png_16bit(path, arr):
+    """
+    Пишет 16-битный PNG (L / RGB / RGBA) потоково, с компрессией по строкам.
+    Работает с Unicode-путями и не требует копии всего изображения.
+    """
+    a = np.ascontiguousarray(arr, dtype=np.uint16)
+    h, w = a.shape[:2]
+    ch = 1 if a.ndim == 2 else a.shape[2]
+    color_type = {1: 0, 3: 2, 4: 6}[ch]
+    stride = w * ch
+
+    comp = zlib.compressobj(6)
+    buf = bytearray()
+    with open(path, "wb") as fh:
+        fh.write(b"\x89PNG\r\n\x1a\n")
+        ihdr = struct.pack(">IIBBBBB", w, h, 16, color_type, 0, 0, 0)
+        _png_chunk(fh, b"IHDR", ihdr)
+
+        for y in range(h):
+            # PNG хранит 16-битные семплы big-endian
+            row16 = a[y].astype(">u2").tobytes()
+            buf += comp.compress(b"\x00" + row16)
+            if len(buf) >= 1 << 20:
+                _png_chunk(fh, b"IDAT", bytes(buf))
+                buf.clear()
+        buf += comp.flush()
+        if buf:
+            _png_chunk(fh, b"IDAT", bytes(buf))
+        _png_chunk(fh, b"IEND", b"")
+
+
+def write_png_8bit(path, arr):
+    """8-битный PNG через PIL: быстрый и Unicode-safe."""
+    a = np.ascontiguousarray(arr, dtype=np.uint8)
+    if a.ndim == 2:
+        Image.fromarray(a, mode="L").save(path)
+    elif a.shape[2] == 3:
+        Image.fromarray(a, mode="RGB").save(path)
+    else:
+        Image.fromarray(a, mode="RGBA").save(path)
 
 
 def save_pbr_map(arr, path, bit_depth=8):
-    """Сохраняет float32 массив 0-1 в PNG. bit_depth: 8 или 16.
-    Работает с Unicode-путями (китайские имена и т.п.)."""
-    arr = np.clip(arr, 0, 1)
+    """
+    Сохраняет карту (uint8/uint16/float 0-1) в PNG нужной битности.
+    Работает с Unicode-путями, без копирования «изображение + его копия».
+    """
+    a = np.asarray(arr)
+    if a.dtype not in (np.uint8, np.uint16):
+        a = to_u8(a) if bit_depth == 8 else to_u16(a)
 
     if bit_depth == 16:
-        data16 = (arr * 65535).astype(np.uint16)
-        if arr.ndim == 2:
-            # Grayscale 16-bit — Pillow умеет с Unicode
-            Image.fromarray(data16, mode="I;16").save(str(path))
-        else:
-            # RGB 16-bit — cv2.imencode + open
-            bgr = cv2.cvtColor(data16, cv2.COLOR_RGB2BGR)
-            ok, buf = cv2.imencode(".png", bgr)
-            if not ok:
-                raise OSError(f"imencode failed: {path}")
-            with open(path, "wb") as f:
-                f.write(buf.tobytes())
+        if a.dtype != np.uint16:
+            a = to_u16(a)
+        write_png_16bit(str(path), a)
     else:
-        if arr.ndim == 2:
-            Image.fromarray((arr * 255).astype(np.uint8), mode="L").save(str(path))
-        else:
-            Image.fromarray((arr * 255).astype(np.uint8), mode="RGB").save(str(path))
+        if a.dtype != np.uint8:
+            a = to_u8(a)
+        write_png_8bit(str(path), a)
 
+
+# ═══════════════════════════════════════════════════════════
+#  ГЛАВНАЯ ФУНКЦИЯ
+# ═══════════════════════════════════════════════════════════
 
 def generate_all_pbr(albedo_pil,
                      height_blur=2.0,
@@ -337,8 +646,20 @@ def generate_all_pbr(albedo_pil,
                      roughness_mode="procedural",
                      roughness_custom=None,
                      edge_blur=1.0,
-                     edge_strength=1.0):
-    height = generate_height(albedo_pil, blur=height_blur, contrast=height_contrast)
+                     edge_strength=1.0,
+                     bit_depth_per_map=None):
+    """
+    Возвращает dict {height, normal, ao, roughness, metallic, orm, edge}.
+    Каждая карта — uint8 или uint16, в зависимости от bit_depth_per_map.
+    """
+    bd = bit_depth_per_map or {}
+
+    def dt(key, default=8):
+        return np.uint16 if bd.get(key, default) == 16 else np.uint8
+
+    height = generate_height(albedo_pil, blur=height_blur,
+                             contrast=height_contrast,
+                             dtype=dt("height", 16))
     normal = generate_normal(
         height,
         strength=normal_strength,
@@ -346,42 +667,26 @@ def generate_all_pbr(albedo_pil,
         clamp=normal_clamp,
         high_pass_radius=normal_high_pass,
         threshold=normal_threshold,
+        dtype=dt("normal", 16),
     )
-    ao = generate_ao(height, radius=ao_radius, intensity=ao_intensity, ao_range=ao_range)
+    ao = generate_ao(height, radius=ao_radius, intensity=ao_intensity,
+                     ao_range=ao_range, dtype=dt("ao"))
 
-    # Roughness: custom map из файла, если загружена
     if roughness_mode == "custom" and roughness_custom is not None:
-        w, h = albedo_pil.size
-        if roughness_custom.shape[:2] != (h, w):
-            roughness = cv2.resize(
-                roughness_custom, (w, h), interpolation=cv2.INTER_LINEAR
-            ).astype(np.float32)
-        else:
-            roughness = roughness_custom.astype(np.float32)
-        roughness = np.clip(roughness, 0.0, 1.0)
+        roughness = _fit_map(roughness_custom, albedo_pil, dt("roughness"))
     else:
         roughness = generate_roughness_advanced(
-            albedo_pil,
-            base=rough_base,
-            variation=rough_variation,
-            detail=rough_detail,
-        )
+            albedo_pil, base=rough_base, variation=rough_variation,
+            detail=rough_detail, dtype=dt("roughness"))
 
-    # Metallic: custom map из файла, если загружена
-    # Metallic: custom map или auto-маска
     if metallic_mode in ("custom", "auto") and metallic_custom is not None:
-        w, h = albedo_pil.size
-        if metallic_custom.shape[:2] != (h, w):
-            metallic = cv2.resize(
-                metallic_custom, (w, h), interpolation=cv2.INTER_LINEAR
-            ).astype(np.float32)
-        else:
-            metallic = metallic_custom.astype(np.float32)
-        metallic = np.clip(metallic, 0.0, 1.0)
+        metallic = _fit_map(metallic_custom, albedo_pil, dt("metallic"))
     else:
-        metallic = generate_metallic(albedo_pil, mode=metallic_mode)
+        metallic = generate_metallic(albedo_pil, mode=metallic_mode,
+                                     dtype=dt("metallic"))
 
-    edge = generate_edge(height, blur=edge_blur, strength=edge_strength)
+    edge = generate_edge(height, blur=edge_blur, strength=edge_strength,
+                         dtype=dt("edge"))
     orm = pack_orm(ao, roughness, metallic)
 
     return {
@@ -395,132 +700,197 @@ def generate_all_pbr(albedo_pil,
     }
 
 
-def remove_soap_adaptive(pil, strength=1.0, window=15, threshold=25.0, original=None):
-    """
-    Финальный pipeline: unsharp по средним частотам, bilateral, tanh soft-clip.
-    Работает только в мыльных зонах, не трогает цвет.
-    """
+def _fit_map(arr, albedo_pil, dtype):
+    """Ресайз пользовательской карты под albedo + приведение битности."""
+    h, w = albedo_pil.size[1], albedo_pil.size[0]
+    a = np.asarray(arr)
+    if a.shape[:2] != (h, w):
+        a = cv2.resize(a, (w, h), interpolation=cv2.INTER_LINEAR)
+    return to_dtype(a, dtype)
+
+
+# ═══════════════════════════════════════════════════════════
+#  ПОСТ-ОБРАБОТКА
+# ═══════════════════════════════════════════════════════════
+
+def remove_soap_adaptive(pil, strength=1.0, window=15, threshold=25.0,
+                         original=None):
+    """Убирает «мыло»: адаптивный unsharp + bilateral + soft-clip (полосами)."""
     if strength <= 0:
         return pil
 
-    rgb = np.array(pil.convert("RGB"))
-    lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
-    L = lab[:, :, 0]
-
+    rgb = _as_rgb_u8(pil)
+    h, w = rgb.shape[:2]
     k = window if window % 2 == 1 else window + 1
-    mean = cv2.blur(L, (k, k))
-    sq_mean = cv2.blur(L * L, (k, k))
-    std = np.sqrt(np.maximum(sq_mean - mean * mean, 0))
-    med = float(np.median(std)) + 1e-6
-    ratio = std / med
-    deficit = np.clip((1.2 - ratio) / 0.6, 0, 1)
-    deficit = cv2.GaussianBlur(deficit, (0, 0), sigmaX=window / 3.0)
-    deficit = np.where(deficit < 0.20, 0.0, deficit)
 
-    if deficit.max() < 0.05:
-        return pil
+    # ─── проход 1: карта «мыльности» по выборке (медиана std) ───
+    std_sample = []
+    for y0, y1 in _bands(h, BAND):
+        lab = cv2.cvtColor(rgb[y0:y1], cv2.COLOR_RGB2LAB)
+        L = lab[:, :, 0].astype(np.float32)
+        mean = cv2.blur(L, (k, k))
+        sq = cv2.blur(L * L, (k, k))
+        std = np.sqrt(np.maximum(sq - mean * mean, 0))
+        std_sample.append(std[::8, ::8].ravel())
+    med = float(np.median(np.concatenate(std_sample))) + 1e-6
+    del std_sample
 
-    hp2 = L - cv2.GaussianBlur(L, (0, 0), sigmaX=2.5)
-    hp3 = L - cv2.GaussianBlur(L, (0, 0), sigmaX=6.0)
+    sig = window / 3.0
+    # halo должен покрывать самый широкий фильтр: blur(k), sigma=6 и sigma=sig
+    halo = max(k // 2 + 1, int(math.ceil(6.0 * 3)) + 2,
+               int(math.ceil(sig * 3)) + 2)
+
+    # ─── проход 2: обработка полосами ───
+    out = np.empty_like(rgb)
+    clip_val = 14.0
     boost = strength * 3.0
-    detail_sum = hp2 * 0.7 + hp3 * 0.4
-    L_sharp = L + detail_sum * boost * deficit
 
-    L_u8 = np.clip(L_sharp, 0, 255).astype(np.uint8)
-    L_clean = cv2.bilateralFilter(L_u8, d=5, sigmaColor=18, sigmaSpace=7).astype(np.float32)
+    for y0, y1 in _bands(h, BAND):
+        t = max(0, y0 - halo)
+        b = min(h, y1 + halo)
+        lab_full = cv2.cvtColor(rgb[t:b], cv2.COLOR_RGB2LAB)
+        Lf = lab_full[:, :, 0].astype(np.float32)
 
-    local_mean = cv2.GaussianBlur(L_clean, (0, 0), sigmaX=3.0)
-    excess = L_clean - local_mean
-    CLIP = 14.0
-    soft_excess = CLIP * np.tanh(excess / CLIP)
-    L_clipped = local_mean + soft_excess
+        mean = cv2.blur(Lf, (k, k))
+        sq = cv2.blur(Lf * Lf, (k, k))
+        std = np.sqrt(np.maximum(sq - mean * mean, 0))
+        ratio = std / med
+        deficit = np.clip((1.2 - ratio) / 0.6, 0, 1)
+        deficit = cv2.GaussianBlur(deficit, (0, 0), sigmaX=sig)
+        deficit = np.where(deficit < 0.20, 0.0, deficit)
 
-    L_final = L * (1 - deficit) + L_clipped * deficit
-    L_final = np.clip(L_final, 0, 255)
+        hp2 = Lf - cv2.GaussianBlur(Lf, (0, 0), sigmaX=2.5)
+        hp3 = Lf - cv2.GaussianBlur(Lf, (0, 0), sigmaX=6.0)
+        L_sharp = Lf + (hp2 * 0.7 + hp3 * 0.4) * boost * deficit
 
-    lab[:, :, 0] = L_final
-    lab = np.clip(lab, 0, 255).astype(np.uint8)
-    result = cv2.cvtColor(lab, cv2.COLOR_LAB2RGB)
-    return Image.fromarray(result, mode="RGB")
-    
+        L_u8 = np.clip(L_sharp, 0, 255).astype(np.uint8)
+        L_clean = cv2.bilateralFilter(L_u8, d=5, sigmaColor=18,
+                                      sigmaSpace=7).astype(np.float32)
+        local_mean = cv2.GaussianBlur(L_clean, (0, 0), sigmaX=3.0)
+        excess = L_clean - local_mean
+        L_clipped = local_mean + clip_val * np.tanh(excess / clip_val)
+
+        L_final = Lf * (1.0 - deficit) + L_clipped * deficit
+        np.clip(L_final, 0, 255, out=L_final)
+
+        lab_full[:, :, 0] = np.clip(L_final, 0, 255).astype(np.uint8)
+        band_rgb = cv2.cvtColor(lab_full, cv2.COLOR_LAB2RGB)
+        o = slice(y0 - t, y0 - t + (y1 - y0))
+        out[y0:y1] = band_rgb[o]
+
+    return Image.fromarray(out, mode="RGB")
+
+
 def boost_saturation(pil, strength=1.15):
-    """
-    Поднимает насыщенность после AI-коррекции.
-    strength: 1.0 = без изменений, 1.15 = +15%, 1.5 = +50%, 0.8 = -20%
-    Работает в HSV — не трогает цветовой тон и яркость.
-    """
+    """Поднимает насыщенность в HSV (полосами, без float32-копий)."""
     if abs(strength - 1.0) < 1e-3:
         return pil
-    rgb = np.array(pil.convert("RGB"))
-    hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV).astype(np.float32)
-    hsv[:, :, 1] = np.clip(hsv[:, :, 1] * strength, 0, 255)
-    hsv = hsv.astype(np.uint8)
-    result = cv2.cvtColor(hsv, cv2.COLOR_HSV2RGB)
-    return Image.fromarray(result, mode="RGB")
-    
+    rgb = _as_rgb_u8(pil)
+    h, w = rgb.shape[:2]
+    out = np.empty_like(rgb)
+    for y0, y1 in _bands(h, BAND):
+        hsv = cv2.cvtColor(rgb[y0:y1], cv2.COLOR_RGB2HSV)
+        s = hsv[:, :, 1].astype(np.float32) * strength
+        hsv[:, :, 1] = np.clip(s, 0, 255).astype(np.uint8)
+        out[y0:y1] = cv2.cvtColor(hsv, cv2.COLOR_HSV2RGB)
+    return Image.fromarray(out, mode="RGB")
+
+
 def make_seamless(pil, hipass=True, hipass_blur=0.15, strength=1.0):
     """
-    Точный порт GIMP tile-seamless.c + опциональный hi-pass pre-filter.
-    
-    hipass: выравнивает яркость краёв (убирает цветовые полосы после бленда).
-    hipass_blur: радиус blur для hi-pass (доля от min(w,h)). Дефолт 0.15.
-    strength: множитель веса (0.5-2.0). 1.0 = чистый GIMP.
+    Порт GIMP tile-seamless: сепарабельные веса + зеркало через np.ix_.
+    Раньше строил np.mgrid полного разрешения и 2 индекса int64 — 2.3 ГБ и 193 с
+    на 4K. Теперь это доли секунды и сотни мегабайт на 8K.
     """
-    arr = np.array(pil.convert("RGB")).astype(np.float32) / 255.0
-    h, w, c = arr.shape
+    rgb = _as_rgb_u8(pil)
+    h, w = rgb.shape[:2]
 
-    # ─── Hi-pass pre-filter ───
+    # ─── hi-pass pre-filter (полосами, без float32-копии кадра) ───
     if hipass:
         blur_r = max(3.0, min(w, h) * hipass_blur)
-        blurred = cv2.GaussianBlur(arr, (0, 0), sigmaX=blur_r)
+        blurred = _blur_rgb_u8(rgb, blur_r)
+        mean_color = (rgb.reshape(-1, 3).mean(axis=0, dtype=np.float64)
+                      .astype(np.float32) / 255.0)
+        fu8 = np.empty_like(rgb)
+        for y0, y1 in _bands(h, BAND):
+            bf = rgb[y0:y1].astype(np.float32) * (1.0 / 255.0)
+            hp = bf - blurred[y0:y1].astype(np.float32) * (1.0 / 255.0) + 0.5
+            res = np.where(hp < 0.5, 2.0 * hp * mean_color,
+                           1.0 - 2.0 * (1.0 - hp) * (1.0 - mean_color))
+            np.clip(res, 0.0, 1.0, out=res)
+            fu8[y0:y1] = (res * 255.0 + 0.5).astype(np.uint8)
+        del blurred
+    else:
+        fu8 = np.ascontiguousarray(rgb)
 
-        # Grain Extract: src - blur + 0.5
-        hp = arr - blurred + 0.5
-
-        # Overlay с усреднённым цветом
-        mean_color = arr.mean(axis=(0, 1), keepdims=True)
-        mean_color = np.ones_like(arr) * mean_color
-
-        # Overlay blend
-        arr = np.where(
-            hp < 0.5,
-            2.0 * hp * mean_color,
-            1.0 - 2.0 * (1.0 - hp) * (1.0 - mean_color)
-        )
-        arr = np.clip(arr, 0.0, 1.0)
-
-    # ─── Точный порт GIMP tile-seamless.c ───
-    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
-
+    # ─── 1D-оси (без mgrid полного разрешения) ───
+    xx = np.arange(w, dtype=np.float32)
+    yy = np.arange(h, dtype=np.float32)
     a = (np.abs(xx - w) - 1.0) / max(w - 1, 1)
     b = (np.abs(yy - h) - 1.0) / max(h - 1, 1)
 
-    denom = a * b + (1.0 - a) * (1.0 - b)
-    denom = np.maximum(denom, 1e-8)
+    # зеркало: x -> w - x (clip), y -> h - y (clip)
+    x_mirror = np.clip((w - xx).astype(np.int64), 0, w - 1)
+    y_mirror = np.clip((h - yy).astype(np.int64), 0, h - 1)
 
-    weight = 1.0 - (a * b) / denom
+    # u = a/(1-a), v = b/(1-b)  →  weight = 1 / (1 + u*v), сепарабельно
+    eps = 1e-8
+    u = a / np.maximum(1.0 - a, eps)
+    v = b / np.maximum(1.0 - b, eps)
 
-    # Особые случаи из GIMP
-    special1 = (a < 1e-8) & (b > 0.99999999)
-    special2 = (a > 0.99999999) & (b < 1e-8)
-    weight = np.where(special1, 1.0, weight)
-    weight = np.where(special2, 0.0, weight)
+    out = np.empty((h, w, 3), np.uint8)
+    for y0, y1 in _bands(h, BAND):
+        vb = v[y0:y1][:, None]
+        weight = 1.0 / (1.0 + vb * u[None, :])
+        np.clip(weight, 0.0, 1.0, out=weight)
 
-    # Strength — множитель
-    if strength != 1.0:
-        weight = np.clip(weight ** strength, 0.0, 1.0)
+        # особые случаи GIMP на диагоналях
+        a_row = a[None, :]
+        b_row = b[y0:y1][:, None]
+        special1 = (a_row < 1e-8) & (b_row > 0.99999999)
+        special2 = (a_row > 0.99999999) & (b_row < 1e-8)
+        weight[special1] = 1.0
+        weight[special2] = 0.0
 
-    weight = np.clip(weight, 0.0, 1.0)
+        if strength != 1.0:
+            np.power(weight, strength, out=weight)
+            np.clip(weight, 0.0, 1.0, out=weight)
 
-    # Зеркало относительно центра
-    x_mirror = (w - xx).astype(int)
-    y_mirror = (h - yy).astype(int)
-    x_mirror = np.clip(x_mirror, 0, w - 1)
-    y_mirror = np.clip(y_mirror, 0, h - 1)
+        src = fu8[y0:y1].astype(np.float32) * (1.0 / 255.0)
+        mirrored = fu8[np.ix_(y_mirror[y0:y1], x_mirror)] \
+            .astype(np.float32) * (1.0 / 255.0)
+        res = weight[..., None] * src + (1.0 - weight[..., None]) * mirrored
+        np.clip(res, 0.0, 1.0, out=res)
+        out[y0:y1] = (res * 255.0 + 0.5).astype(np.uint8)
+    return Image.fromarray(out, mode="RGB")
 
-    mirrored = arr[y_mirror, x_mirror, :]
 
-    result = weight[..., None] * arr + (1.0 - weight[..., None]) * mirrored
+def _blur_rgb_u8(rgb, radius):
+    """
+    Очень большое гауссово размытие RGB: считаем на уменьшенной копии.
 
-    result = np.clip(result, 0.0, 1.0)
-    return Image.fromarray((result * 255).astype(np.uint8), mode="RGB")
+    cv2.GaussianBlur с sigma=600 строит ядро ~3600 px и работает минутами —
+    поэтому blur для hi-pass (низкочастотная составляющая) считается
+    на уменьшенной копии и растягивается обратно.
+    """
+    h, w = rgb.shape[:2]
+    step = max(2, int(radius / 8))
+    sw = max(8, w // step)
+    sh = max(8, h // step)
+    small = cv2.resize(rgb, (sw, sh), interpolation=cv2.INTER_AREA)
+    small = cv2.GaussianBlur(small, (0, 0), sigmaX=max(0.8, radius / step))
+    return cv2.resize(small, (w, h), interpolation=cv2.INTER_LINEAR)
+
+
+# ═══════════════════════════════════════════════════════════
+#  СОВМЕСТИМОСТЬ (старые имена)
+# ═══════════════════════════════════════════════════════════
+
+def _to_luminance(pil):
+    """PIL → float32 2D 0..1 (совместимость)."""
+    return _lum_float_banded(_as_rgb_u8(pil))
+
+
+def _pil_to_float(pil):
+    """PIL → float32 0..1 (совместимость)."""
+    return _as_rgb_u8(pil).astype(np.float32) / 255.0

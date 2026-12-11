@@ -239,7 +239,7 @@ class CompressTab:
                 ft.Container(height=14),
                 divider(th["fg3"]),
                 ft.Container(height=10),
-                section_title("Рекурсия", th["fg3"]),
+                section_title(self.t("recursive_short"), th["fg3"]),
                 ft.Container(height=6),
                 ft.Checkbox(
                     label=self.t("recursive_label"),
@@ -372,7 +372,7 @@ class CompressTab:
             )
             if not path:
                 return
-            S["compress_progress_text"].value = "💾 Сохранение..."
+            S["compress_progress_text"].value = self.t("log_saving")
             S["compress_progress_text"].visible = True
             S["compress_progress_bar"].value = None
             S["compress_progress_bar"].visible = True

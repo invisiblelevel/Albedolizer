@@ -1,14 +1,14 @@
 [Setup]
 AppName=Albedolizer
-AppVersion=1.7.8
-AppVerName=Albedolizer 1.7.8
+AppVersion=1.7.9
+AppVerName=Albedolizer 1.7.9
 AppPublisher=INV.LVL
 AppPublisherURL=https://github.com/invisiblelevel/Albedolizer
 DefaultDirName={autopf}\Albedolizer
 DefaultGroupName=Albedolizer
 DisableProgramGroupPage=yes
 OutputDir=installer_output
-OutputBaseFilename=Albedolizer_Setup_v1.7.8
+OutputBaseFilename=Albedolizer_Setup_v1.7.9
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern

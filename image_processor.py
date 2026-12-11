@@ -14,6 +14,10 @@ from PIL import Image
 from config import TEXTURE_PROFILES
 
 
+# ═══════════════════════════════════════════════════════════
+#  МАТЕМАТИЧЕСКИЙ FALLBACK
+# ═══════════════════════════════════════════════════════════
+
 def fallback_correct(pil, profile_key):
     """
     Математическая коррекция: CLAHE + soft-clip в LAB.
@@ -23,7 +27,7 @@ def fallback_correct(pil, profile_key):
     dark_t = prof["dark"]
     light_t = prof["light"]
 
-    lab = np.array(pil.convert("LAB")).astype(np.uint8)
+    lab = np.array(pil.convert("LAB"), dtype=np.uint8)
     L = lab[:, :, 0]
 
     p1 = float(np.percentile(L, 1))
@@ -51,16 +55,19 @@ def fallback_correct(pil, profile_key):
 
     blend = 0.4 + need * 0.3
     L_new = (L_clahe.astype(np.float32) * blend +
-              L.astype(np.float32) * (1 - blend))
+             L.astype(np.float32) * (1 - blend))
+    del L_clahe
 
     hard_dark = max(0, dark_t - 20)
     hard_light = min(255, light_t + 20)
 
     dark_excess = np.maximum(0, hard_dark - L_new)
-    L_new = L_new + dark_excess * 0.6
+    L_new += dark_excess * 0.6
+    del dark_excess
 
     light_excess = np.maximum(0, L_new - hard_light)
-    L_new = L_new - light_excess * 0.6
+    L_new -= light_excess * 0.6
+    del light_excess
 
     new_range = np.percentile(L_new, 99) - np.percentile(L_new, 1)
     target_range = hard_light - hard_dark
@@ -75,37 +82,41 @@ def fallback_correct(pil, profile_key):
             L_stretched = hard_dark + L_mixed * (hard_light - hard_dark)
             L_new = L_new * 0.7 + L_stretched * 0.3
 
-    L_final = np.clip(L_new, 0, 255).astype(np.uint8)
-    lab[:, :, 0] = L_final
+    lab[:, :, 0] = np.clip(L_new, 0, 255).astype(np.uint8)
+    del L_new
     result = Image.fromarray(lab, mode="LAB").convert("RGB")
 
-    arr = np.array(result).astype(np.uint8)
-    hsv = cv2.cvtColor(arr, cv2.COLOR_RGB2HSV).astype(np.float32)
-    hsv[:, :, 1] = np.clip(hsv[:, :, 1] * 1.02, 0, 255)
-    arr_back = cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2RGB)
+    arr = np.array(result, dtype=np.uint8)
+    hsv = cv2.cvtColor(arr, cv2.COLOR_RGB2HSV)
+    hsv[:, :, 1] = np.clip(hsv[:, :, 1].astype(np.float32) * 1.02,
+                           0, 255).astype(np.uint8)
+    arr_back = cv2.cvtColor(hsv, cv2.COLOR_HSV2RGB)
     return Image.fromarray(arr_back, mode="RGB")
 
+
+# ═══════════════════════════════════════════════════════════
+#  AI-КОРРЕКЦИЯ
+# ═══════════════════════════════════════════════════════════
 
 def ai_correct(pil, exe_path, model_path, timeout=300):
     """
     AI-коррекция через autolevels.exe.
     Возвращает (PIL | None, ok, error_message | None).
-    Не пишет в log — просто возвращает статус.
     """
     if not (os.path.exists(exe_path) and os.path.exists(model_path)):
-        return None, False, "AI-модель/autolevels.exe не найдены"
+        return None, False, "ai_model_missing"
 
     try:
         tmpdir = tempfile.mkdtemp(prefix="albedolizer_")
         try:
             src_path = os.path.join(tmpdir, "input.png")
             pil.save(src_path)
-            creation_flags = 0x08000000 if os.name == 'nt' else 0
+            creation_flags = 0x08000000 if os.name == "nt" else 0
             result = subprocess.run(
                 [exe_path, "--model", model_path,
                  "--outdir", tmpdir, src_path],
                 capture_output=True, text=True, timeout=timeout,
-                creationflags=creation_flags
+                creationflags=creation_flags,
             )
             if result.returncode != 0:
                 return None, False, f"autolevels: {result.stderr[:150]}"
@@ -115,35 +126,22 @@ def ai_correct(pil, exe_path, model_path, timeout=300):
                 img = Image.open(out_path).convert("RGB")
                 img.load()
                 return img, True, None
-            else:
-                return None, False, "результат не создан"
+            return None, False, "no_result"
         finally:
             shutil.rmtree(tmpdir, ignore_errors=True)
     except subprocess.TimeoutExpired:
-        return None, False, "таймаут"
+        return None, False, "timeout"
     except Exception as e:
         return None, False, f"{type(e).__name__}: {e}"
-        
-# Синглтон ONNX-модели — грузится один раз, переиспользуется.
-_LUT_MODEL = None
-_LUT_MODEL_PATH = None
 
 
 def _get_lut_model(onnx_path: str):
-    """Возвращает singleton LUTwithBGridModel, грузит один раз."""
-    global _LUT_MODEL, _LUT_MODEL_PATH
-    if _LUT_MODEL is not None and _LUT_MODEL_PATH == onnx_path:
-        return _LUT_MODEL
-    try:
-        from lut_model import LUTwithBGridModel
-    except ImportError as e:
-        raise RuntimeError(f"lut_model не найден: {e}")
+    """Возвращает singleton LUTwithBGridModel (грузит один раз)."""
+    from lut_model import LUTwithBGridModel
     m = LUTwithBGridModel()
     if not m.is_loaded():
         if not m.load(onnx_path):
-            raise RuntimeError("не удалось загрузить ONNX")
-    _LUT_MODEL = m
-    _LUT_MODEL_PATH = onnx_path
+            raise RuntimeError("lut_load_failed")
     return m
 
 
@@ -151,16 +149,24 @@ def lut_correct(pil, onnx_path):
     """
     AI-коррекция через LUTwithBGrid (ONNX).
     Гибрид: яркость из модели, цвет из оригинала.
-    Модель — singleton, переиспользуется между вызовами.
     Возвращает (PIL | None, ok, error_message | None).
     """
     if not os.path.exists(onnx_path):
-        return None, False, "LUTwithBGrid ONNX не найден"
+        return None, False, "lut_model_missing"
     try:
         model = _get_lut_model(onnx_path)
         result = model.correct(pil)
         if result is None:
-            return None, False, "LUTwithBGrid вернул None"
+            return None, False, "lut_returned_none"
         return result, True, None
     except Exception as e:
         return None, False, f"{type(e).__name__}: {e}"
+
+
+def free_ai_models():
+    """Выгружает ONNX-сессии, если они больше не нужны (возвращает память ОС)."""
+    try:
+        from lut_model import LUTwithBGridModel
+        LUTwithBGridModel().release()
+    except Exception:
+        pass

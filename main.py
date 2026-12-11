@@ -3,14 +3,18 @@ main.py — точка входа Albedolizer.
 
 Тонкая сборка: state + тема + пути + FilePicker + CLIP → Header, Rail,
 LogPanel, активная вкладка. Вся логика — в core/ и ui/.
+
+Вкладки кэшируются: переключение по рельсу больше не пересобирает
+сотни контролов заново (это было и медленно, и мусорило в памяти).
 """
 
 import os
 import sys
 import asyncio
+import concurrent.futures
+
 import flet as ft
 import cv2
-import concurrent.futures
 
 from config import (
     APP_VERSION, APP_BUILD, AUTOLEVELS_EXE_NAME, AUTOLEVELS_MODEL_NAME,
@@ -21,7 +25,6 @@ from clip_model import CLIPMaterialClassifier
 from translations import T
 
 from core.state import create_state, persist_settings
-from core.io import pil_to_b64  # noqa — используется через модули
 
 from ui.theme import theme_for, THEME_DARK, THEME_LIGHT
 from ui.helpers import log, refresh_log, clear_log
@@ -68,9 +71,9 @@ def _resolve_icon_path(base_dir: str) -> str:
 
 def main(page: ft.Page):
     cv2.setNumThreads(1)
-    asyncio.get_event_loop().set_default_executor(
-        concurrent.futures.ThreadPoolExecutor(max_workers=4)
-    )
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+    asyncio.get_running_loop().set_default_executor(executor)
+
     # ═══ Настройки и state ═══
     user_settings = load_settings()
     S = create_state(user_settings)
@@ -90,13 +93,19 @@ def main(page: ft.Page):
     page.title = f"Albedolizer v{APP_VERSION}"
     page.padding = 0
     page.spacing = 0
-    page.window.width = WINDOW_WIDTH
-    page.window.height = WINDOW_HEIGHT
-    page.window.opacity = 1.0
+
+    win = page.window
+    saved = user_settings.get("window") or {}
+    win.width = saved.get("width") or WINDOW_WIDTH
+    win.height = saved.get("height") or WINDOW_HEIGHT
+    win.min_width = 1024
+    win.min_height = 680
+    win.opacity = 1.0
+    # Своя полоса заголовка в цветах приложения
+    win.title_bar_hidden = True
+    win.title_bar_buttons_hidden = True
 
     # ═══ Авто-масштаб интерфейса под HiDPI / 4K ═══
-    # SetProcessDpiAwareness уже вызван на уровне модуля (до ft.run).
-    # Здесь только читаем DPI и ставим scale.
     try:
         import ctypes
         user32 = ctypes.windll.user32
@@ -107,9 +116,7 @@ def main(page: ft.Page):
             dpi = ctypes.windll.gdi32.GetDeviceCaps(hdc, 88)  # LOGPIXELSX
             user32.ReleaseDC(0, hdc)
         if dpi and dpi > 0:
-            # 96 DPI = 100%. На 4K обычно 144 или 192.
-            # 0.85 — компенсация, чтобы UI не был слишком крупным.
-            page.window.scale = max(1.0, round((dpi / 96.0) * 0.85, 2))
+            win.scale = max(1.0, round((dpi / 96.0) * 0.85, 2))
     except Exception:
         pass
 
@@ -121,7 +128,7 @@ def main(page: ft.Page):
 
     icon_path = _resolve_icon_path(base_dir)
     if os.path.exists(icon_path):
-        page.window.icon = icon_path
+        win.icon = icon_path
 
     # ═══ CLIP + FilePicker ═══
     S["clip"] = CLIPMaterialClassifier()
@@ -132,7 +139,7 @@ def main(page: ft.Page):
         lang = S.get("lang", "en")
         if lang not in T:
             lang = "en"
-        return T[lang].get(key, key)
+        return T[lang].get(key, T["en"].get(key, key))
 
     def current_theme():
         return theme_for(S["theme"])
@@ -141,7 +148,7 @@ def main(page: ft.Page):
         th = current_theme()
         page.bgcolor = th["bg"]
         page.theme_mode = (ft.ThemeMode.DARK if S["theme"] == "dark"
-                            else ft.ThemeMode.LIGHT)
+                           else ft.ThemeMode.LIGHT)
         return th
 
     # ═══ Коллбеки ═══
@@ -149,21 +156,20 @@ def main(page: ft.Page):
         persist_settings(S, save_settings, page)
 
     def on_rebuild():
-        rebuild_ui()
+        rebuild_ui(invalidate=True)
 
     def on_toggle_mode():
         S["ui_mode"] = ("advanced" if S["ui_mode"] == "simple"
-                         else "simple")
-        # Если активная вкладка недоступна в новом режиме — на single
+                        else "simple")
         S["active_tab"] = get_default_tab(S)
         on_persist()
-        rebuild_ui()
+        rebuild_ui(invalidate=True)
 
     def on_toggle_theme():
         S["theme"] = "light" if S["theme"] == "dark" else "dark"
         apply_theme()
         on_persist()
-        rebuild_ui()
+        rebuild_ui(invalidate=True)
 
     LANG_CYCLE = ["ru", "en", "zh"]
 
@@ -174,10 +180,9 @@ def main(page: ft.Page):
             return
         S["lang"] = code
         on_persist()
-        rebuild_ui()
+        rebuild_ui(invalidate=True)
 
     def on_toggle_lang():
-        # циклическое переключение (для горячей клавиши, если есть)
         idx = LANG_CYCLE.index(S["lang"]) if S["lang"] in LANG_CYCLE else 0
         on_set_lang(LANG_CYCLE[(idx + 1) % len(LANG_CYCLE)])
 
@@ -191,65 +196,83 @@ def main(page: ft.Page):
     def on_rail_change(key):
         if not is_tab_available(S, key):
             return
+        if S.get("active_tab") == key:
+            return
         S["active_tab"] = key
-        rebuild_ui()
+        rebuild_ui(invalidate=False)
 
     def on_clear_log():
         clear_log(S)
 
-    # ═══ UI-элементы, разделяемые между вкладками ═══
+    # ═══ UI-элементы, общие для вкладок (создаются один раз) ═══
     def build_shared_elements():
         th = current_theme()
         S["progress_bar"] = ft.ProgressBar(
             value=None, visible=False, color=th["accent"],
             bgcolor=th["input"], height=4, bar_height=4)
         S["progress_text"] = ft.Text("", color=th["fg2"], size=12,
-                                       font_family=FONT, visible=False)
+                                     font_family=FONT, visible=False)
         S["pbr_progress_bar"] = ft.ProgressBar(
             value=None, visible=False, color=th["pbr"],
             bgcolor=th["input"], height=4, bar_height=4)
         S["pbr_progress_text"] = ft.Text("", color=th["fg2"], size=12,
-                                           font_family=FONT, visible=False)
+                                         font_family=FONT, visible=False)
         S["batch_progress_bar"] = ft.ProgressBar(
             value=0, visible=True, color=th["batch"],
             bgcolor=th["input"], height=4, bar_height=4)
         S["batch_progress_text"] = ft.Text("", color=th["fg2"], size=12,
-                                             font_family=FONT)
+                                           font_family=FONT)
         S["compress_progress_bar"] = ft.ProgressBar(
             value=0, visible=True, color=th["compress"],
             bgcolor=th["input"], height=4, bar_height=4)
         S["compress_progress_text"] = ft.Text("", color=th["fg2"], size=12,
-                                                font_family=FONT)
+                                              font_family=FONT)
         S["realism_progress_bar"] = ft.ProgressBar(
             value=None, visible=False, color=th["accent"],
             bgcolor=th["input"], height=4, bar_height=4)
         S["realism_progress_text"] = ft.Text("", color=th["fg2"], size=12,
-                                               font_family=FONT, visible=False)
+                                             font_family=FONT, visible=False)
         S["stats_column"] = ft.Column([], spacing=4)
         S["log_column_bottom"] = ft.ListView(spacing=3, auto_scroll=True,
-                                               expand=True, padding=4)
+                                             expand=True, padding=4)
         S["buttons"] = {}
         S["pbr_buttons"] = {}
         S["compress_buttons"] = {}
         S["pbr_map_buttons"] = {}
-        # Восстановить строки лога после rebuild
         refresh_log(S)
+
+    def update_shared_theme(th):
+        """Перекрашивает общие контролы при смене темы (без пересоздания)."""
+        pairs = (
+            ("progress_bar", th["accent"]),
+            ("pbr_progress_bar", th["pbr"]),
+            ("batch_progress_bar", th["batch"]),
+            ("compress_progress_bar", th["compress"]),
+            ("realism_progress_bar", th["accent"]),
+        )
+        for key, color in pairs:
+            bar = S.get(key)
+            if bar is not None:
+                bar.color = color
+                bar.bgcolor = th["input"]
+        for key in ("progress_text", "pbr_progress_text", "batch_progress_text",
+                    "compress_progress_text", "realism_progress_text"):
+            ctrl = S.get(key)
+            if ctrl is not None:
+                ctrl.color = th["fg2"]
 
     # ═══ Хоткеи ═══
     def on_keyboard(e: ft.KeyboardEvent):
-        # Если открыт диалог — не трогаем
         for dlg in page.overlay:
             if isinstance(dlg, ft.AlertDialog) and dlg.open:
                 return
 
         tab = S.get("active_tab", "single")
 
-        # Делегируем в SingleTab, если он активен
         if tab == "single" and "single_tab" in S:
             if S["single_tab"].run_hotkey(e):
                 return
 
-        # Ctrl+O / Ctrl+S / Ctrl+R / Ctrl+Z / Space / Enter для других вкладок
         key = (e.key or "").lower()
 
         if e.ctrl and key == "o":
@@ -284,15 +307,62 @@ def main(page: ft.Page):
 
     page.on_keyboard_event = on_keyboard
 
+    # ═══ Кэш вкладок ═══
+    tab_cache = {}
+
+    def build_tab(active):
+        key = (active, S["ui_mode"], S["lang"], S["theme"])
+        cached = tab_cache.get(key)
+        if cached is not None:
+            return cached
+
+        if active == "single":
+            single = SingleTab(page, S, t, picker, paths, current_theme(),
+                               S["clip"], on_rebuild, on_persist, on_toggle_lang)
+            S["single_tab"] = single
+            view = single.build()
+        elif active == "pbr":
+            pbr = PbrTab(page, S, t, picker, paths, current_theme(),
+                         on_rebuild, on_persist)
+            S["pbr_tab"] = pbr
+            view = pbr.build()
+        elif active == "export":
+            exp = ExportTab(page, S, t, picker, paths, current_theme(),
+                            on_rebuild, on_persist)
+            S["export_tab"] = exp
+            view = exp.build()
+        elif active == "realism":
+            rl = RealismTab(page, S, t, picker, paths, current_theme(),
+                            on_rebuild, on_persist)
+            S["realism_tab"] = rl
+            view = rl.build()
+        elif active == "batch":
+            bt = BatchTab(page, S, t, picker, paths, current_theme(),
+                          on_rebuild, on_persist)
+            S["batch_tab"] = bt
+            view = bt.build()
+        elif active == "compress":
+            cp = CompressTab(page, S, t, picker, paths, current_theme(),
+                             on_rebuild, on_persist)
+            S["compress_tab"] = cp
+            view = cp.build()
+        else:
+            view = ft.Container()
+
+        tab_cache[key] = view
+        return view
+
     # ═══ Сборка UI ═══
-    def rebuild_ui():
+    def rebuild_ui(invalidate: bool = False):
+        if invalidate:
+            tab_cache.clear()
+
         th = apply_theme()
-        build_shared_elements()
+        update_shared_theme(th)
 
-        # Активная вкладка (после смены режима она может стать недоступной)
         S["active_tab"] = get_default_tab(S)
+        active = S["active_tab"]
 
-        # ─── Header ───
         header = Header(
             page, S, t, th, APP_VERSION,
             on_toggle_mode, on_toggle_theme,
@@ -300,59 +370,18 @@ def main(page: ft.Page):
             on_set_lang=on_set_lang,
         ).build()
 
-        # ─── Активная вкладка ───
-        active = S["active_tab"]
+        tab_view = build_tab(active)
 
-        if active == "single":
-            single = SingleTab(page, S, t, picker, paths, th, S["clip"],
-                                on_rebuild, on_persist, on_toggle_lang)
-            S["single_tab"] = single
-            tab_view = single.build()
-        elif active == "pbr":
-            pbr = PbrTab(page, S, t, picker, paths, th,
-                          on_rebuild, on_persist)
-            S["pbr_tab"] = pbr
-            tab_view = pbr.build()
-        elif active == "export":
-            exp = ExportTab(page, S, t, picker, paths, th,
-                             on_rebuild, on_persist)
-            S["export_tab"] = exp
-            tab_view = exp.build()
-        elif active == "realism":
-            rl = RealismTab(page, S, t, picker, paths, th,
-                             on_rebuild, on_persist)
-            S["realism_tab"] = rl
-            tab_view = rl.build()
-        elif active == "batch":
-            bt = BatchTab(page, S, t, picker, paths, th,
-                           on_rebuild, on_persist)
-            S["batch_tab"] = bt
-            tab_view = bt.build()
-        elif active == "compress":
-            cp = CompressTab(page, S, t, picker, paths, th,
-                              on_rebuild, on_persist)
-            S["compress_tab"] = cp
-            tab_view = cp.build()
-        else:
-            tab_view = ft.Container()
-
-        # ─── Rail ───
         rail = build_rail(page, S, t, th, on_rail_change)
-
-        # ─── LogPanel ───
         log_panel = LogPanel(page, S, t, th, on_clear_log).build()
 
-        # ─── Компоновка ───
         content_holder = ft.Container(
             content=tab_view,
             padding=ft.Padding.symmetric(horizontal=16, vertical=12),
             expand=True,
         )
 
-        body = ft.Row([
-            rail,
-            content_holder,
-        ], spacing=0, expand=True)
+        body = ft.Row([rail, content_holder], spacing=0, expand=True)
 
         page.controls.clear()
         page.add(
@@ -365,9 +394,11 @@ def main(page: ft.Page):
         page.update()
 
     # ═══ Первый рендер ═══
+    build_shared_elements()
     rebuild_ui()
-    log(S, t("welcome_1"), color=current_theme()["fg2"],
-        fg2=current_theme()["fg2"])
+
+    log(S, t("welcome_1").format(version=APP_VERSION),
+        color=current_theme()["fg2"], fg2=current_theme()["fg2"])
     log(S, t("welcome_2"), color=current_theme()["fg2"],
         fg2=current_theme()["fg2"])
     page.update()
@@ -379,7 +410,7 @@ def main(page: ft.Page):
             th = current_theme()
             dlg = show_welcome_dialog(
                 page, S, t, th, base_dir,
-                on_switch_advanced=rebuild_ui,
+                on_switch_advanced=on_rebuild,
                 persist_fn=on_persist,
             )
             page.overlay.append(dlg)
@@ -389,8 +420,6 @@ def main(page: ft.Page):
 
 
 # ═══ DPI awareness — ДО создания окна Flet ═══
-# SetProcessDpiAwareness надо вызвать до ft.run(), иначе Windows
-# не отдаёт реальный DPI, и scale не применяется.
 if sys.platform == "win32":
     try:
         import ctypes

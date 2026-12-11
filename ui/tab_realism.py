@@ -227,7 +227,7 @@ class RealismTab:
     async def realism_apply(self, e=None):
         th = self.theme
         if self.S.get("realism_source") is None:
-            log(self.S, "   ⚠ Сначала загрузи текстуру",
+            log(self.S, self.t("log_need_texture"),
                 color=th["warn"], fg2=th["fg2"])
             self.page.update()
             return

@@ -721,7 +721,7 @@ class SingleTab:
             _t0 = _time.time()
             ai_result, ai_ok, err = await asyncio.to_thread(self._apply_ai)
             _dt = _time.time() - _t0
-            log(self.S, f"   ⏱ AI-коррекция: {_dt:.2f} сек",
+            log(self.S, self.t("log_ai_time").format(dt=_dt),
                 color=th["fg2"], fg2=th["fg2"])
 
             if ai_ok and ai_result is not None:
@@ -740,7 +740,7 @@ class SingleTab:
                 if err:
                     log(self.S, f"   ⚠ AI: {err}", color=th["warn"],
                         fg2=th["fg2"])
-                log(self.S, "   → AI недоступен. Применяется fallback.",
+                log(self.S, self.t("log_ai_unavailable"),
                     color=th["warn"], fg2=th["fg2"])
                 result = await asyncio.to_thread(
                     apply_fallback, self.S["original"], self.S["profile"]
@@ -777,7 +777,7 @@ class SingleTab:
     async def _correct_math_path(self):
         """Math-путь для do_auto_correct."""
         th = self.theme
-        log(self.S, "   → Режим: Math коррекция",
+        log(self.S, self.t("log_math_mode"),
             color=th["fg2"], fg2=th["fg2"])
         result = await asyncio.to_thread(
             apply_fallback, self.S["original"], self.S["profile"]
@@ -880,7 +880,7 @@ class SingleTab:
             if ai_ok and ai_result is not None:
                 result = ai_result
             else:
-                log(self.S, "   → AI недоступен. Применяется fallback.",
+                log(self.S, self.t("log_ai_unavailable"),
                     color=th["warn"], fg2=th["fg2"])
                 result = await asyncio.to_thread(
                     apply_fallback, img, self.S["profile"]

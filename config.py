@@ -6,9 +6,9 @@ config.py — все константы, словари и настройки Al
 # ═══════════════════════════════════════════════════════════
 #  МЕТА
 # ═══════════════════════════════════════════════════════════
-PP_TITLE = "Albedolizer v1.7.8"
-APP_VERSION = "1.7.8"
-APP_BUILD = "2026-10-15"
+PP_TITLE = "Albedolizer v1.7.9"
+APP_VERSION = "1.7.9"
+APP_BUILD = "2026-12-11"
 APP_AUTHOR = "INV.LVL"
 WINDOW_WIDTH = 1280
 WINDOW_HEIGHT = 820

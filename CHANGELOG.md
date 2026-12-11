@@ -1,24 +1,85 @@
 # Changelog
 
-## [1.7.8-beta] — 2026-10-15
+## [1.7.9-beta] — 2026-12-11
 
-Recursive batch processing + Unicode fixes.
+Большой технический релиз: память, скорость, локали, титлбар и уборка репозитория.
+Версия 1.7.8 была промежуточной сборкой без отдельного списка изменений.
 
-### Added
-- **Recursive folder processing** — Batch, PBR Batch, and Compress Batch now support subfolders via "Include subfolders" checkbox.
-- **Output folder protection** — recursively collected files automatically skip Albedolizer output folders (`_corrected`, `_pbr_output`, `_compressed`, `_realism`, `_unity_hdrp_gl`, `_unity_hdrp_dx`, `_unity_urp_gl`, `_unity_urp_dx`, `_unreal_gl`, `_unreal_dx`, `_godot_gl`, `_godot_dx`) and system folders (`node_modules`, `.git`, `__pycache__`, `dist`, `build`, `.venv`, `venv`, `.idea`, `.vscode`).
-- **Folder structure preservation** — batch outputs now mirror the source folder hierarchy inside `_corrected`, `_pbr_output`, `_compressed`.
-- **Safety limits** — warning at 5000+ files, hard stop at 10000+ files. Max recursion depth: 10 levels.
-- **Translations** — `recursive_label` / `recursive_hint` keys added for RU / EN / ZH.
+### Память — главное
 
-### Fixed
-- **8-bit Unicode save** — `core/io.py::save_16bit_or_8bit` now uses `cv2.imencode` + `open('wb')` for both 8-bit and 16-bit PNGs. Fixes crashes on Windows with Chinese/Russian/non-ASCII paths in 8-bit mode.
-- **albedolizer_cli.py** — removed duplicated `except Exception` block in `main()` that printed the error twice.
+Обработка PBR больше не держит в памяти по несколько float32-копий кадра.
+Всё считается полосами (bands) в 8/16-битных буферах. Замеры пикового
+рабочего набора процесса (один поток, как в приложении):
 
-### Changed
-- `tab_batch.py`, `tab_pbr.py`, `tab_compress.py` — new `_collect_files()` helper with recursive + protection logic.
-- `core/state.py` — new keys: `batch_recursive`, `pbr_batch_recursive`, `compress_recursive`.
-- `translations.py` — new keys: `recursive_label`, `recursive_hint` (RU / EN / ZH).
+| Сценарий | Было | Стало |
+|---|---|---|
+| PBR 4K (все карты) | 2 120 МБ | ~570 МБ |
+| PBR 8K (все карты) | 8 361 МБ | ~1 900 МБ |
+| Soap removal 8K | 6 127 МБ | ~1 230 МБ |
+| Seamless 4K | 2 311 МБ / 193 с | ~0.15 с на плитке, 1.8 с на 4K |
+| Seamless 8K | (минуты, ОГБ) | 8.6 с / ~1 390 МБ |
+| Превью тайлинга 8K | +2 400 МБ | не строит полный кадр |
+| 16-bit RGB PNG | +1 200 МБ | потоковая запись без копий |
+
+- **`pbr_generator.py` переписан** — полосовая обработка (`BAND = 512` с halo),
+  карты возвращаются как `uint8`/`uint16` вместо `float32`, `np.mgrid`
+  полного разрешения больше не используется.
+- **`remove_soap_adaptive`** — полосы + медиана по выборке вместо полной
+  карты std на 268 МБ.
+- **`make_seamless`** — корень тормозов: `cv2.GaussianBlur` с sigma≈600
+  строил ядро ~3600 px. Теперь hi-pass считается на уменьшенной копии,
+  веса — сепарабельные (u⊗v), зеркало — через `np.ix_`. 4K: 193 с → ~2 с.
+- **`realism.py`** — полосовая обработка, без float32-копий RGB/HSV.
+- **`lut_model.py`** — сессия ONNX без арены памяти, вход модели ограничен
+  8 Мпикс (было 32 Мпикс): яркостный канал всё равно возвращается апскейлом.
+- **`clip_model.py`** — сессии без арены, появился `release()`.
+- **`core/image_ops.analyze_image`** — больше не кладёт карту яркости
+  (до 268 МБ на 8K) в `stats`; heatmap считает её локально.
+- **`make_tiled`** — сначала ужимает исходник, потом тайлит (было 1.8 ГБ
+  на превью 1800 px с 8K-текстуры).
+- **Сохранение PNG** — 16-битные RGB/RGBA пишутся потоково (zlib по строкам),
+  без `cv2.cvtColor` на весь кадр; Unicode-пути работают для всех карт.
+
+### Исправленные баги
+
+- **`generate_height` терял 16 бит** — при `uint16` значения не масштабировались
+  (0..255 вместо 0..65535), из-за чего normal/ao/edge считались почти от чёрного.
+- **`generate_normal`** — имена `h` (высота) и `h` (размер) конфликтовали.
+- **`remove_soap_adaptive` возвращал тот же объект `pil`** — алиасинг,
+  из-за которого в батче можно было получить «пустую» картинку.
+- **`engine_export.save_engine_map`** писал 16-битные карты через
+  `cv2.imwrite` — падало на китайских именах файлов. Теперь общий Unicode-safe путь.
+- **`engine_export.pack_*`** теперь понимают `uint8`/`uint16`, а не только float.
+- **CLIP-токенайзер без `transformers`** — `transformers` не был в
+  `requirements.txt`, автоопределение материала падало с ImportError.
+  Написан свой BPE-токенайзер (`clip_tokenizer.py`): id совпадают с
+  HuggingFace `CLIPTokenizer` на всех 267 промптах классификатора.
+- **`save_16bit_or_8bit`** больше не делает лишних копий и не ломается на Unicode.
+- **Батч-обработка** — реже `gc.collect()` в горячем цикле (он держит GIL).
+- **`settings.DEFAULT_SETTINGS["lang"] = "ru"`** — автоопределение языка
+  системы не срабатывало на первом запуске. Теперь пусто → определяется.
+- **Версии в About** берутся из `config.py`, а не хардкодятся.
+- **`asyncio.get_event_loop()`** заменён на `get_running_loop()`.
+
+### Интерфейс
+
+- **Своя полоса заголовка** вместо стандартной Windows: в цветах темы,
+  перетаскивание, двойной клик — развернуть, кнопки «свернуть / развернуть / закрыть»
+  с подсветкой при наведении.
+- **Кэш вкладок** — переключение по рельсу больше не пересобирает сотни
+  контролов; общие прогресс-бары создаются один раз и перекрашиваются при смене темы.
+- **Размер окна запоминается** между запусками (был в настройках, но не применялся).
+- **Локализация** — 30+ захардкоженных русских строк (логи, диалоги, прогресс)
+  переведены на ключи; ключи синхронизированы между RU/EN/ZH (311 ключей в каждом).
+- **Тултип темы** переведён (был "Toggle theme" на всех языках).
+
+### Репозиторий
+
+- **`.gitignore`** — `__pycache__`, `build/`, `dist/`, `dist_cli/`, `installer_output/`,
+  `*.onnx`, `*.pth`, `*.bak`, `imgui.ini`, IDE-мусор. Модели не попадают в git.
+- **Удалён мусор**: `.bak`-копии (5 файлов), тестовые картинки `metal_test.png`,
+  `test_texture.png`, `real_metal.png`, `FiveK_sRGB.pth`, пустые `*_check.txt`,
+  `imgui.ini`, `check_types.py`.
 
 ---
 

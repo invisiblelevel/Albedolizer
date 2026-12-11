@@ -18,7 +18,7 @@ from core.io import save_16bit_or_8bit, pil_to_b64, fmt_size, safe_open_rgb, saf
 from core.state import remember_folder, init_dir
 from pbr_generator import save_pbr_map, to_preview_pil
 from ui.icons import img_icon
-from ui.theme import make_btn, make_chip, section_title, divider
+from ui.theme import make_btn, make_chip, section_title, divider, collapsible
 from ui.helpers import (
     log, show_pbr_progress, hide_pbr_progress,
 )
@@ -646,36 +646,36 @@ class PbrTab:
                                            0.40, 0.10, 0.15),
                 ], spacing=4),
                 ft.Container(height=10),
-                section_title(self.t("pbr_metal_manual_title"), th["fg3"]),
-                ft.Container(height=4),
-                ft.Text(self.t("pbr_metal_tolerance"), color=th["fg2"],
-                        size=11, font_family=FONT),
-                ft.Slider(min=0.05, max=0.60, divisions=22,
-                          value=self.S.get("pbr_metal_tolerance", 0.20),
-                          label="{value:.2f}",
-                          active_color=th["pbr"], inactive_color=th["input"],
-                          on_change=lambda e: self.S.update(
-                              {"pbr_metal_tolerance": e.control.value})),
-                ft.Text(self.t("pbr_metal_softness"), color=th["fg2"],
-                        size=11, font_family=FONT),
-                ft.Slider(min=0.0, max=0.5, divisions=20,
-                          value=self.S.get("pbr_metal_softness", 0.05),
-                          label="{value:.2f}",
-                          active_color=th["pbr"], inactive_color=th["input"],
-                          on_change=lambda e: self.S.update(
-                              {"pbr_metal_softness": e.control.value})),
-                ft.Text(self.t("pbr_metal_negative_tolerance"),
-                        color=th["fg2"], size=11, font_family=FONT),
-                ft.Slider(min=0.02, max=0.40, divisions=19,
-                          value=self.S.get("pbr_metal_negative_tolerance", 0.10),
-                          label="{value:.2f}",
-                          active_color=th["save"], inactive_color=th["input"],
-                          on_change=lambda e: self.S.update(
-                              {"pbr_metal_negative_tolerance":
-                               e.control.value})),
-                ft.Container(height=8),
-                ft.Text(self.t("pbr_metal_auto_footer"), color=th["fg3"],
-                        size=10, font_family=FONT),
+                collapsible(self.t("pbr_metal_manual_title"), [
+                    ft.Text(self.t("pbr_metal_tolerance"), color=th["fg2"],
+                            size=11, font_family=FONT),
+                    ft.Slider(min=0.05, max=0.60, divisions=22,
+                              value=self.S.get("pbr_metal_tolerance", 0.20),
+                              label="{value:.2f}",
+                              active_color=th["pbr"], inactive_color=th["input"],
+                              on_change=lambda e: self.S.update(
+                                  {"pbr_metal_tolerance": e.control.value})),
+                    ft.Text(self.t("pbr_metal_softness"), color=th["fg2"],
+                            size=11, font_family=FONT),
+                    ft.Slider(min=0.0, max=0.5, divisions=20,
+                              value=self.S.get("pbr_metal_softness", 0.05),
+                              label="{value:.2f}",
+                              active_color=th["pbr"], inactive_color=th["input"],
+                              on_change=lambda e: self.S.update(
+                                  {"pbr_metal_softness": e.control.value})),
+                    ft.Text(self.t("pbr_metal_negative_tolerance"),
+                            color=th["fg2"], size=11, font_family=FONT),
+                    ft.Slider(min=0.02, max=0.40, divisions=19,
+                              value=self.S.get("pbr_metal_negative_tolerance", 0.10),
+                              label="{value:.2f}",
+                              active_color=th["save"], inactive_color=th["input"],
+                              on_change=lambda e: self.S.update(
+                                  {"pbr_metal_negative_tolerance":
+                                   e.control.value})),
+                    ft.Container(height=8),
+                    ft.Text(self.t("pbr_metal_auto_footer"), color=th["fg3"],
+                            size=10, font_family=FONT),
+                ], th),
             ], spacing=2),
             visible=(self.S.get("pbr_metallic") == "auto"),
         )
@@ -818,7 +818,7 @@ class PbrTab:
         if show_key:
             self.S["pbr_current_map"] = show_key
         self._refresh_batch_label()
-        log(self.S, f"📂 Batch: загружена {base_name}",
+        log(self.S, self.t("log_batch_loaded").format(name=base_name),
             color=self.theme["fg2"], fg2=self.theme["fg2"])
         self.page.update()
 
@@ -966,6 +966,7 @@ class PbrTab:
             metallic_custom=m_custom,
             roughness_mode=r_mode,
             roughness_custom=r_custom,
+            bit_depth_per_map=S.get("pbr_bit_depth_per_map"),
         )
 
     async def _maybe_rebuild_auto_metal_mask(self):
@@ -984,7 +985,7 @@ class PbrTab:
                 )
                 S["pbr_metallic_custom"] = mask
                 pct = mask_white_pct(mask)
-                log(S, f"🎨 Metallic auto: {pct:.1f}% белых",
+                log(S, self.t("log_metallic_auto").format(pct=pct),
                     color=self.theme["fg2"], fg2=self.theme["fg2"])
             except Exception as ex:
                 log(S, f"   ⚠ Auto metallic: {ex}",
@@ -1083,7 +1084,8 @@ class PbrTab:
                 "--lang", S.get("lang", "ru"),
             ]
             subprocess.Popen(cmd)
-            log(S, "👁 Viewer запущен", color=th["success"], fg2=th["fg2"])
+            log(S, self.t("log_viewer_started"),
+                color=th["success"], fg2=th["fg2"])
             await asyncio.sleep(0.3)
             await hide_pbr_progress(S, self.page)
         except Exception as ex:
@@ -1110,15 +1112,14 @@ class PbrTab:
 
             # Лимиты
             if len(files) > 10000:
-                log(S, f"❌ Слишком много файлов: {len(files)}. "
-                       "Выбери другую папку.",
+                log(S, self.t("log_too_many_files").format(n=len(files))
+                       + " " + self.t("log_choose_other_folder"),
                     color=th["danger"], fg2=th["fg2"])
                 self.page.update()
                 S["pbr_batch_running"] = False
                 return
             if len(files) > 5000:
-                log(S, f"⚠ Найдено {len(files)} файлов. "
-                       "Это может занять много времени.",
+                log(S, self.t("log_may_take_long").format(n=len(files)),
                     color=th["warn"], fg2=th["fg2"])
 
             if not files:
@@ -1135,11 +1136,13 @@ class PbrTab:
             m_mode = S.get("pbr_metallic", "black")
             r_mode = S.get("pbr_roughness", "procedural")
             if m_mode == "custom":
-                log(S, f"   ⚠ Custom Metallic map будет применена ко ВСЕМ "
-                       f"{len(files)} текстурам", color=th["warn"], fg2=th["fg2"])
+                log(S, self.t("log_custom_map_warning").format(
+                    map="Metallic", n=len(files)),
+                    color=th["warn"], fg2=th["fg2"])
             if r_mode == "custom":
-                log(S, f"   ⚠ Custom Roughness map будет применена ко ВСЕМ "
-                       f"{len(files)} текстурам", color=th["warn"], fg2=th["fg2"])
+                log(S, self.t("log_custom_map_warning").format(
+                    map="Roughness", n=len(files)),
+                    color=th["warn"], fg2=th["fg2"])
 
             m_custom = S.get("pbr_metallic_custom") if m_mode in ("custom", "auto") else None
             r_custom = S.get("pbr_roughness_custom") if r_mode == "custom" else None
@@ -1151,7 +1154,7 @@ class PbrTab:
             log(S, f"📁 {self.t('pbr_dialog_folder')}: {folder}"
                    + (f" ({self.t('recursive_label')})" if recursive else ""),
                 color=th["fg2"], fg2=th["fg2"])
-            log(S, f"   Найдено: {total_files} файлов",
+            log(S, self.t("log_folder_found").format(n=total_files),
                 color=th["fg2"], fg2=th["fg2"])
 
             for i, fp in enumerate(files, 1):
@@ -1234,7 +1237,7 @@ class PbrTab:
         th = self.theme
         try:
             files = await self.picker.pick_files(
-                dialog_title="Выбери Metallic map (grayscale)",
+                dialog_title=self.t("dialog_pick_metallic"),
                 allowed_extensions=["png", "jpg", "jpeg", "tif", "tiff", "bmp"],
                 initial_directory=init_dir(S),
             )
@@ -1243,12 +1246,12 @@ class PbrTab:
             fp = files[0].path
             remember_folder(S, fp)
             img = await asyncio.to_thread(safe_open_gray, fp)
-            arr = np.array(img).astype(np.float32) / 255.0
+            arr = np.array(img)
             if S.get("pbr_source") is not None:
                 arr, ok = await self._ask_resize_dialog(
                     arr, S["pbr_source"], "Metallic")
                 if not ok:
-                    log(S, "   ⚠ Metallic загрузка отменена",
+                    log(S, self.t("log_metallic_cancelled"),
                         color=th["warn"], fg2=th["fg2"])
                     self.page.update()
                     return
@@ -1258,7 +1261,7 @@ class PbrTab:
             log(S, f"⚙ Metallic map загружена: {os.path.basename(fp)}",
                 color=th["success"], fg2=th["fg2"])
             if S.get("pbr_source") is not None and S.get("pbr_result") is not None:
-                log(S, "   → Автогенерация PBR с новой картой...",
+                log(S, self.t("log_autogen_pbr"),
                     color=th["fg2"], fg2=th["fg2"])
                 await self.pbr_do_generate(None)
             else:
@@ -1273,7 +1276,7 @@ class PbrTab:
         th = self.theme
         try:
             files = await self.picker.pick_files(
-                dialog_title="Выбери Roughness map (grayscale)",
+                dialog_title=self.t("dialog_pick_roughness"),
                 allowed_extensions=["png", "jpg", "jpeg", "tif", "tiff", "bmp"],
                 initial_directory=init_dir(S),
             )
@@ -1282,12 +1285,12 @@ class PbrTab:
             fp = files[0].path
             remember_folder(S, fp)
             img = await asyncio.to_thread(safe_open_gray, fp)
-            arr = np.array(img).astype(np.float32) / 255.0
+            arr = np.array(img)
             if S.get("pbr_source") is not None:
                 arr, ok = await self._ask_resize_dialog(
                     arr, S["pbr_source"], "Roughness")
                 if not ok:
-                    log(S, "   ⚠ Roughness загрузка отменена",
+                    log(S, self.t("log_rough_cancelled"),
                         color=th["warn"], fg2=th["fg2"])
                     self.page.update()
                     return
@@ -1297,7 +1300,7 @@ class PbrTab:
             log(S, f"🔧 Roughness map загружена: {os.path.basename(fp)}",
                 color=th["success"], fg2=th["fg2"])
             if S.get("pbr_source") is not None and S.get("pbr_result") is not None:
-                log(S, "   → Автогенерация PBR с новой картой...",
+                log(S, self.t("log_autogen_pbr"),
                     color=th["fg2"], fg2=th["fg2"])
                 await self.pbr_do_generate(None)
             else:
@@ -1360,7 +1363,7 @@ class PbrTab:
         S = self.S
         th = self.theme
         if S.get("pbr_source") is None:
-            log(S, "   ⚠ Сначала загрузи Albedo в PBR",
+            log(S, self.t("log_need_albedo"),
                 color=th["warn"], fg2=th["fg2"])
             self.page.update()
             return

@@ -37,18 +37,20 @@ def analyze_image(pil: Image.Image, profile_key: str) -> dict:
     """
     Считает статистику яркости по профилю.
     Возвращает dict с min/max/avg/median/p1/p99/dark_pct/light_pct и порогами.
+    Сама карта яркости НЕ кладётся в dict: на 8K это 268 МБ, которые
+    раньше жили в stats и таскались в диалоги.
     """
     lum = get_luminance(pil)
     prof = TEXTURE_PROFILES[profile_key]
     dt = prof["dark"]
     lt = prof["light"]
     total = lum.size
-    dark_px = int(np.sum(lum < dt))
-    light_px = int(np.sum(lum > lt))
-    return {
-        "min": float(np.min(lum)),
-        "max": float(np.max(lum)),
-        "avg": float(np.mean(lum)),
+    dark_px = int(np.count_nonzero(lum < dt))
+    light_px = int(np.count_nonzero(lum > lt))
+    stats = {
+        "min": float(lum.min()),
+        "max": float(lum.max()),
+        "avg": float(lum.mean()),
         "median": float(np.median(lum)),
         "p1": float(np.percentile(lum, 1)),
         "p99": float(np.percentile(lum, 99)),
@@ -58,8 +60,8 @@ def analyze_image(pil: Image.Image, profile_key: str) -> dict:
         "light_t": lt,
         "dark_px": dark_px,
         "light_px": light_px,
-        "lum": lum,
     }
+    return stats
 
 
 def is_valid(stats: dict, noise_threshold: float = 5.0) -> bool:
@@ -70,11 +72,11 @@ def is_valid(stats: dict, noise_threshold: float = 5.0) -> bool:
 
 def make_heatmap(pil: Image.Image, stats: dict) -> Image.Image:
     """Красит проблемные пиксели: тёмные → красный, светлые → синий."""
-    arr = np.array(pil.convert("RGB")).copy()
-    lum = stats["lum"]
+    arr = np.array(pil.convert("RGB"), dtype=np.uint8).copy()
+    lum = get_luminance(pil)
     arr[lum < stats["dark_t"]] = [255, 0, 0]
     arr[lum > stats["light_t"]] = [0, 100, 255]
-    return Image.fromarray(arr.astype(np.uint8))
+    return Image.fromarray(arr, mode="RGB")
 
 
 # ═══════════════════════════════════════════════════════════
@@ -133,13 +135,20 @@ def apply_realism(pil: Image.Image, grain: float,
 
 def make_tiled(pil: Image.Image, tiles: int = 3,
                max_size: int = 1800) -> Image.Image:
-    """Плитка tiles×tiles, обрезанная до max_size."""
-    w, h = pil.size
+    """
+    Плитка tiles×tiles. Сначала ужимает исходник, потом тайлит:
+    раньше на 8K это был буфер 9×8K ≈ 1.8 ГБ ради превью 1800 px.
+    """
+    target = max(1, max_size // max(1, tiles))
+    src = pil
+    if src.width > target or src.height > target:
+        src = src.copy()
+        src.thumbnail((target, target), Image.LANCZOS)
+    w, h = src.size
     tiled = Image.new("RGB", (w * tiles, h * tiles))
     for x in range(tiles):
         for y in range(tiles):
-            tiled.paste(pil, (x * w, y * h))
-    tiled.thumbnail((max_size, max_size), Image.LANCZOS)
+            tiled.paste(src, (x * w, y * h))
     return tiled
     
 # ═══════════════════════════════════════════════════════════
@@ -170,10 +179,12 @@ def generate_pbr_all(pil: Image.Image, vals: dict,
                      metallic_mode: str = "black",
                      metallic_custom=None,
                      roughness_mode: str = "procedural",
-                     roughness_custom=None) -> dict:
+                     roughness_custom=None,
+                     bit_depth_per_map: dict = None) -> dict:
     """
     Обёртка над generate_all_pbr. Принимает vals-словарь (как в S['pbr_values'])
-    и режимы metallic/roughness.
+    и режимы metallic/roughness. bit_depth_per_map — целевая битность карт,
+    чтобы не считать 16-битные карты там, где хватит 8 бит.
     """
     from pbr_generator import generate_all_pbr
     return generate_all_pbr(
@@ -193,6 +204,7 @@ def generate_pbr_all(pil: Image.Image, vals: dict,
         metallic_custom=metallic_custom,
         roughness_mode=roughness_mode,
         roughness_custom=roughness_custom,
+        bit_depth_per_map=bit_depth_per_map,
     )
 
 
@@ -238,8 +250,15 @@ def pick_color_from_pixel(pil: Image.Image, x: int, y: int,
 
 
 def mask_white_pct(mask: np.ndarray, threshold: float = 0.5) -> float:
-    """Сколько процентов маски белое."""
-    return float((mask > threshold).mean() * 100)
+    """Сколько процентов маски белое (понимает uint8/uint16/float)."""
+    a = np.asarray(mask)
+    if a.dtype == np.uint8:
+        thr = threshold * 255.0
+    elif a.dtype == np.uint16:
+        thr = threshold * 65535.0
+    else:
+        thr = threshold
+    return float((a > thr).mean() * 100)
 
 
 # ═══════════════════════════════════════════════════════════

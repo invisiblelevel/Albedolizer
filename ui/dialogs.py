@@ -9,7 +9,7 @@ import os
 import webbrowser
 import flet as ft
 
-from config import WALLETS
+from config import WALLETS, APP_VERSION, APP_BUILD
 from ui.icons import img_icon
 from ui.theme import make_btn, divider
 from ui.helpers import log
@@ -44,8 +44,8 @@ def create_info_dialog(page, S, t, theme, base_dir) -> ft.AlertDialog:
 
     # ─── About content ───
     about_rows = [
-        ("about_version", "1.7.8"),
-        ("about_build", "2026-10-15"),
+        ("about_version", APP_VERSION),
+        ("about_build", APP_BUILD),
         ("about_author", "INV.LVL"),
         ("about_license", "Free / Open Source"),
     ]
@@ -155,7 +155,7 @@ def create_info_dialog(page, S, t, theme, base_dir) -> ft.AlertDialog:
         manual_path = os.path.join(base_dir, "manual.html")
         if os.path.exists(manual_path):
             webbrowser.open(f"file:///{manual_path.replace(os.sep, '/')}")
-            log(S, "📖 Мануал открыт в браузере",
+            log(S, t("log_manual_opened"),
                 color=th["fg2"], fg2=th["fg2"])
         else:
             log(S, f"⚠ manual.html не найден: {manual_path}",

@@ -254,18 +254,17 @@ class ExportTab:
         self.preview_hint.visible = False
 
     def _build_preview_pil(self, arr):
+        """Превью канала: понимает uint8/uint16/float без потери значений."""
+        from pbr_generator import to_u8
         ch = self.S.get("export_preview_channel", "rgb")
         if arr.ndim == 2:
-            a = np.clip(arr, 0, 1)
-            return Image.fromarray((a * 255).astype(np.uint8), mode="L")
+            return Image.fromarray(to_u8(arr), mode="L")
         if ch in ("r", "g", "b", "a"):
             idx = {"r": 0, "g": 1, "b": 2, "a": 3}[ch]
             if idx >= arr.shape[2]:
                 return None
-            a = np.clip(arr[..., idx], 0, 1)
-            return Image.fromarray((a * 255).astype(np.uint8), mode="L")
-        a = np.clip(arr[..., :3], 0, 1)
-        return Image.fromarray((a * 255).astype(np.uint8), mode="RGB")
+            return Image.fromarray(to_u8(arr[..., idx]), mode="L")
+        return Image.fromarray(to_u8(arr[..., :3]), mode="RGB")
 
     # ─── Действия ───
 
@@ -278,7 +277,7 @@ class ExportTab:
             return
         src = {k: v for k, v in S["pbr_result"].items() if v is not None}
         if "albedo" not in src and S.get("pbr_source") is not None:
-            arr = np.array(S["pbr_source"].convert("RGB")).astype(np.float32) / 255.0
+            arr = np.array(S["pbr_source"].convert("RGB"), dtype=np.uint8)
             src["albedo"] = arr
         S["export_source"] = src
         base = "PBR"
@@ -294,7 +293,7 @@ class ExportTab:
         th = self.theme
         S = self.S
         folder = await self.picker.get_directory_path(
-            dialog_title="Выбери папку с PBR-картами",
+            dialog_title=self.t("dialog_pick_pbr_folder"),
             initial_directory=init_dir(S))
         if not folder:
             return
@@ -317,7 +316,7 @@ class ExportTab:
         th = self.theme
         S = self.S
         files = await self.picker.pick_files(
-            dialog_title="Выбери Detail Mask (grayscale)",
+            dialog_title=self.t("dialog_pick_detail"),
             allowed_extensions=["png", "jpg", "jpeg", "tif", "tiff", "bmp"],
             initial_directory=init_dir(S))
         if not files or not files[0].path:
@@ -326,7 +325,7 @@ class ExportTab:
         remember_folder(S, fp)
         try:
             img = Image.open(fp).convert("L")
-            arr = np.array(img).astype(np.float32) / 255.0
+            arr = np.array(img)
             S["export_custom_detail"] = arr
             S["export_detail_mode"] = "custom"
             log(S, f"{self.t('export_log_detail_loaded')} "
@@ -358,7 +357,7 @@ class ExportTab:
             result = await asyncio.to_thread(
                 pack_for_engine, S["export_source"], engine, nf, detail_mask)
             if not result or "packed" not in result:
-                log(S, "   ⚠ Упаковка не удалась",
+                log(S, self.t("log_packing_failed"),
                     color=th["warn"], fg2=th["fg2"])
                 await hide_pbr_progress(S, self.page)
                 return

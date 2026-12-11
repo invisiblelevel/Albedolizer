@@ -110,7 +110,7 @@ def clear_stats(S: dict):
 #  ПРОГРЕСС-БАРЫ (async)
 # ═══════════════════════════════════════════════════════════
 
-async def show_progress(S: dict, page: ft.Page, text: str = "Обработка...",
+async def show_progress(S: dict, page: ft.Page, text: str = "...",
                         fg2: str = "#9aa0a6"):
     bar = S.get("progress_bar")
     lbl = S.get("progress_text")
@@ -135,7 +135,7 @@ async def hide_progress(S: dict, page: ft.Page):
     await asyncio.sleep(0.02)
 
 
-async def show_pbr_progress(S: dict, page: ft.Page, text: str = "Обработка..."):
+async def show_pbr_progress(S: dict, page: ft.Page, text: str = "..."):
     bar = S.get("pbr_progress_bar")
     lbl = S.get("pbr_progress_text")
     if bar:
@@ -160,7 +160,7 @@ async def hide_pbr_progress(S: dict, page: ft.Page):
 
 
 async def show_realism_progress(S: dict, page: ft.Page,
-                                 text: str = "Обработка..."):
+                                 text: str = "..."):
     bar = S.get("realism_progress_bar")
     lbl = S.get("realism_progress_text")
     if bar:
