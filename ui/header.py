@@ -69,17 +69,26 @@ class Header:
         th = self.theme
         page = self.page
 
-        def _minimize(e=None):
+        async def _minimize(e=None):
             page.window.minimized = True
+            try:
+                page.window.update()
+            except Exception:
+                page.update()
 
         self._max_btn_icon = img_icon("square", th["fg2"], 13)
 
-        def _maximize(e=None):
+        async def _maximize(e=None):
             page.window.maximized = not page.window.maximized
             self._refresh_max_icon(self._max_btn_icon)
+            try:
+                page.window.update()
+            except Exception:
+                page.update()
 
-        def _close(e=None):
-            page.window.close()
+        async def _close(e=None):
+            # Window.close() — корутина: без await окно не закрывалось вовсе
+            await page.window.close()
 
         left = ft.Row([
             ft.Container(

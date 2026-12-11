@@ -85,7 +85,7 @@ def add_realism(pil, grain=0.15, highpass=0.30, variation=0.20, seed=None):
             u8 = np.clip(f * 255.0 + 0.5, 0, 255).astype(np.uint8)
             blur = cv2.GaussianBlur(u8, (0, 0), sigmaX=sigma_hp)
             hp = u8.astype(np.float32) - blur.astype(np.float32)
-            f += hp[..., None] / 255.0 * highpass * 0.6
+            f += hp / 255.0 * highpass * 0.6
             del u8, blur, hp
 
         # ─── 3. HSV-вариация ───

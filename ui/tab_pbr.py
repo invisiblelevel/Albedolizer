@@ -90,11 +90,23 @@ class PbrTab:
             self.preview_image.visible = True
         S["pbr_preview"] = self.preview_image
 
-        self.preview_hint = ft.Text(self.t("pbr_preview_hint"),
-                                    color=th["fg3"], size=14,
-                                    font_family=FONT,
-                                    visible=(S.get("pbr_source") is None
-                                             and S.get("pbr_result") is None))
+        self.preview_hint = ft.Container(
+            content=ft.Column([
+                img_icon("image-plus", th["fg3"], 44),
+                ft.Text(self.t("load_zone_title"), size=15,
+                        color=th["fg2"], font_family=FONT),
+                ft.Text(self.t("load_zone_sub"), size=11,
+                        color=th["fg3"], font_family=FONT),
+            ], spacing=8,
+               horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+               alignment=ft.MainAxisAlignment.CENTER),
+            alignment=ft.Alignment.CENTER,
+            expand=True,
+            ink=True,
+            visible=(S.get("pbr_source") is None
+                     and S.get("pbr_result") is None),
+            on_click=lambda e: self.page.run_task(self._load_from_zone, None),
+        )
         S["pbr_preview_hint"] = self.preview_hint
 
         self.batch_label = ft.Text("", color=th["fg"], size=12,
@@ -132,13 +144,15 @@ class PbrTab:
         preview_box = ft.Container(
             content=ft.InteractiveViewer(
                 content=ft.Stack([
-                    ft.Container(content=self.preview_hint,
-                                 alignment=ft.Alignment.CENTER, expand=True),
                     ft.Container(content=self.preview_image,
                                  alignment=ft.Alignment.CENTER, expand=True),
+                    # зона загрузки — прямой child Stack'а (как в Single):
+                    # внутри промежуточного Container она теряла клики
+                    self.preview_hint,
                     ft.Container(content=self.batch_nav_panel,
                                  alignment=ft.Alignment.BOTTOM_RIGHT,
-                                 padding=12),
+                                 padding=12,
+                                 visible=len(S["pbr_batch_results"]) > 0),
                 ], expand=True),
                 min_scale=0.5, max_scale=8.0, expand=True,
             ),
@@ -198,6 +212,13 @@ class PbrTab:
     # ═══════════════════════════════════════════════════════════
     #  ТУЛБАРЫ
     # ═══════════════════════════════════════════════════════════
+    async def _load_from_zone(self, e=None):
+        """Клик по пустому вьюпорту PBR — загрузить Albedo."""
+        if self.S["ui_mode"] == "simple":
+            await self.pbr_do_simple_generate(None)
+        else:
+            await self.pbr_do_load(None)
+
     def _build_toolbar_simple(self) -> ft.Row:
         th = self.theme
         gen_btn = make_btn(self.t("pbr_gen"), self.pbr_do_simple_generate,

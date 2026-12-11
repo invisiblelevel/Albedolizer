@@ -35,8 +35,11 @@ ENV/
 *.spec.bak
 Albedolizer_Setup_v*.exe
 installer_output/
+version_info.txt
+build_cli/
 viewer.exe
 *.log
+compilate_release.ps1
 
 # ─── Модели и веса (качаются отдельно / лежат в релизе) ───
 *.onnx

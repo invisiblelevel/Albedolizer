@@ -100,27 +100,48 @@ class SingleTab:
                 "preview_image_visible", True)
         self.S["preview_image"] = self.preview_image
 
+        file_info_text = ft.Text("", color=self.theme["fg"], size=12,
+                                 font_family=FONT_MONO, selectable=True)
+        self.file_info_text = file_info_text
         file_info_lbl = ft.Container(
-            content=ft.Text("", color=self.theme["fg"], size=12,
-                            font_family=FONT_MONO, selectable=True),
+            content=ft.Row([
+                img_icon("folder-open", self.theme["fg3"], 13),
+                file_info_text,
+            ], spacing=8, vertical_alignment=ft.CrossAxisAlignment.CENTER,
+               tight=True),
             bgcolor=self.theme["input"], border_radius=6,
             padding=ft.Padding.symmetric(vertical=6, horizontal=10),
-            visible=False,
+            visible=False, ink=True,
+            tooltip=self.t("load_again"),
+            on_click=lambda e: self.page.run_task(self._load_from_zone, None),
         )
         self.file_info_label = file_info_lbl
         self.S["file_info_label"] = file_info_lbl
         self._update_file_info()
 
-        preview_hint = ft.Text(self.t("preview_hint"),
-                                color=self.theme["fg3"], size=14,
-                                font_family=FONT,
-                                visible=not bool(self.S.get("preview_image_src")))
+        preview_hint = ft.Container(
+            content=ft.Column([
+                img_icon("image-plus", self.theme["fg3"], 44),
+                ft.Text(self.t("load_zone_title"), size=15,
+                        color=self.theme["fg2"], font_family=FONT),
+                ft.Text(self.t("load_zone_sub"), size=11,
+                        color=self.theme["fg3"], font_family=FONT),
+            ], spacing=8,
+               horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+               alignment=ft.MainAxisAlignment.CENTER),
+            alignment=ft.Alignment.CENTER,
+            expand=True,
+            ink=True,
+            visible=not bool(self.S.get("preview_image_src")),
+            on_click=lambda e: self.page.run_task(self._load_from_zone, None),
+        )
 
         preview_content = ft.Stack([
-            ft.Container(content=preview_hint,
-                         alignment=ft.Alignment.CENTER, expand=True),
             ft.Container(content=self.preview_image,
                          alignment=ft.Alignment.CENTER, expand=True),
+            # зона загрузки — ВЫШЕ картинки, иначе невидимый контейнер
+            # перехватывает клики и «Нажми, чтобы загрузить» не реагирует
+            preview_hint,
         ], expand=True)
 
         preview_box = ft.Container(
@@ -170,6 +191,13 @@ class SingleTab:
             expand=True,
             visible=True,
         )
+
+    async def _load_from_zone(self, e=None):
+        """Клик по пустому вьюпорту — открыть файл в текущем режиме."""
+        if self.S["ui_mode"] == "simple":
+            await self.do_simple_process(None)
+        else:
+            await self.open_file(None)
 
     def run_hotkey(self, e) -> bool:
         """
@@ -247,20 +275,18 @@ class SingleTab:
         th = self.theme
         btns = self.buttons
 
-        btns["load"] = make_btn(
-            self.t("load"), self.open_file, th["accent"],
-            icon="folder-open", size=13, vertical=11, horizontal=16,
-        )
         btns["check"] = make_btn(
             self.t("check"), self.do_check, th["accent"],
             icon="search-check",
             disabled=(self.S["original"] is None),
             size=13, vertical=11, horizontal=16,
         )
+        # Автокоррекция доступна сразу после загрузки текстуры,
+        # а не только после проваленной проверки
         btns["fix"] = make_btn(
             self.t("fix"), self.do_auto_correct, th["success"],
             icon="wand-sparkles",
-            disabled=not self.S.get("need_fix", False),
+            disabled=(self.S["original"] is None),
             size=13, vertical=11, horizontal=16,
         )
         btns["preview_toggle"] = make_btn(
@@ -281,8 +307,9 @@ class SingleTab:
             size=13, vertical=11, horizontal=16,
         )
 
+        # Кнопки «Открыть» больше нет: файл грузится из вьюпорта,
+        # по Ctrl+O или кликом по плашке с именем файла.
         return ft.Row([
-            btns["load"],
             btns["check"],
             btns["fix"],
             btns["preview_toggle"],
@@ -626,7 +653,7 @@ class SingleTab:
                 size_str = fmt_size(os.path.getsize(S["image_path"]))
             except Exception:
                 size_str = "—"
-            lbl.content.value = (
+            self.file_info_text.value = (
                 f"{name}  ·  {w}×{h}  ·  {mode}  ·  {size_str}"
             )
             lbl.visible = True

@@ -1005,6 +1005,9 @@ T["ru"].update({
     "dialog_pick_detail": "Выбери Detail Mask (grayscale)",
     "log_custom_map_warning": "   ⚠ Custom {map} будет применена ко ВСЕМ {n} текстурам",
     "recursive_short": "Рекурсия",
+    "load_zone_title": "Нажми, чтобы загрузить текстуру",
+    "load_zone_sub": "PNG · JPG · TIF · BMP",
+    "load_again": "Открыть другую текстуру",
 })
 
 T["en"].update({
@@ -1040,6 +1043,9 @@ T["en"].update({
     "dialog_pick_detail": "Pick Detail Mask (grayscale)",
     "log_custom_map_warning": "   ⚠ Custom {map} will be applied to ALL {n} textures",
     "recursive_short": "Recursive",
+    "load_zone_title": "Click to load a texture",
+    "load_zone_sub": "PNG · JPG · TIF · BMP",
+    "load_again": "Load another texture",
 })
 
 T["zh"].update({
@@ -1075,6 +1081,9 @@ T["zh"].update({
     "dialog_pick_detail": "选择 Detail Mask（灰度）",
     "log_custom_map_warning": "   ⚠ 自定义 {map} 将应用于全部 {n} 张纹理",
     "recursive_short": "递归",
+    "load_zone_title": "点击加载纹理",
+    "load_zone_sub": "PNG · JPG · TIF · BMP",
+    "load_again": "加载另一张纹理",
 })
 
 

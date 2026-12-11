@@ -48,7 +48,7 @@ Free Godot Editor add-on that generates PBR maps and auto-creates StandardMateri
 
 ## What's new in v1.7.9-beta
 
-Performance and memory release. The app no longer needs 16 GB of RAM to open an 8K texture.
+Performance, memory and a big bug-fix pass. The app no longer needs 16 GB of RAM to open an 8K texture.
 
 ### Memory
 - **PBR pipeline rewritten** — banded processing in 8/16-bit buffers instead of several float32 copies of the frame. Peak memory: 4K `2.1 GB → 0.57 GB`, 8K `8.4 GB → 1.9 GB`.
@@ -60,26 +60,32 @@ Performance and memory release. The app no longer needs 16 GB of RAM to open an 
 - **CLIP** — loads on demand and can be released; 174 MB of models do not stay pinned forever.
 
 ### Fixed
+- **Black viewport after AI correction** — the LUTwithBGrid wrapper lost the `* 255` scaling, so a float 0..1 model output was truncated to 0/1 and the preview turned black.
+- **Realism tab crashed** — an extra axis in the banded high-pass overlay broke broadcasting.
+- **Close button did nothing** — `Window.close()` is a coroutine and was called without `await`; min/max also needed a `window.update()` to reach the client.
+- **Load zone ignored clicks** — the image container sat above it in the `Stack` and swallowed pointer events.
 - **16-bit height was broken** — values were not scaled to the 16-bit range, so normal/AO/edge were computed from a nearly black map.
 - **CLIP tokenizer without `transformers`** — the dependency was missing from `requirements.txt`, so material auto-detect failed on a clean install. A self-contained BPE tokenizer now ships with the app (ids match HuggingFace CLIP exactly on all 267 prompts).
 - **16-bit engine export** — used `cv2.imwrite`, which breaks on Chinese file names.
 - **Soap filter aliasing** — could return the same PIL object it received.
 - **Language auto-detect on first launch** — the default `ru` in settings overrode system detection.
-- **Version in About** is taken from `config.py` instead of being hardcoded.
+- **`viewer.exe` crashed on console output** — emoji in `print()` under cp1251; the viewer is also now verified to actually contain moderngl.
 
 ### Interface
-- **Custom window title bar** in the app theme: drag, double-click to maximize, hover-highlighted minimize / maximize / close buttons.
+- **Custom window title bar** in the app theme: drag, double-click to maximize, working minimize / maximize / close buttons.
+- **Load zone in the viewport** (Single and PBR): a large clickable area with an icon, "Click to load a texture" and the supported formats — no more guessing that the texture is loaded through the Auto-Correct button.
+- **"Open" button removed** from the Single toolbar — the load zone, Ctrl+O and the file-info bar do the job.
+- **Auto-Correct is enabled right after loading** a texture instead of waiting for a failed check.
 - **Tab caching** — switching tabs no longer rebuilds hundreds of controls; shared progress bars are created once.
 - **Window size is remembered** between launches.
-- **Localization** — 30+ hardcoded Russian strings moved to translation keys; RU/EN/ZH key sets are in sync (311 keys each).
+- **Localization** — 30+ hardcoded Russian strings moved to translation keys; RU/EN/ZH key sets are in sync.
+- **Drag & drop is not possible on Flet 1.0.3** — the API exposes no file-drop events and the window belongs to a separate Flutter client, so a clickable drop zone replaces it.
 
 ### Repository
 - **`.gitignore` added** — build output, model weights, caches and IDE files stay out of git.
 - **Junk removed** — `.bak` copies, test images, `FiveK_sRGB.pth`, empty check files.
 
 ---
-
-## Previous: v1.7.6-beta
 
 ## Features
 
@@ -195,6 +201,23 @@ Performance and memory release. The app no longer needs 16 GB of RAM to open an 
     cd Albedolizer
     pip install -r requirements.txt
     python main.py
+
+### Building a release (maintainers)
+
+One command, from the project root:
+
+    powershell -ExecutionPolicy Bypass -File .\build_release.ps1
+
+What it does:
+- creates and reuses a build venv in `%LOCALAPPDATA%\AlbedolizerBuild` (flet 1.0.3, PyInstaller, OpenCV headless, ONNX Runtime, NumPy, Pillow);
+- **wipes `build/`, `dist/`, `dist_cli/`, `__pycache__`** — a stale `build/` cache is the usual reason for a release that suddenly ships the old UI;
+- builds `dist\Albedolizer.exe`, `dist\viewer.exe` and `dist_cli\albedolizer_cli.exe`;
+- copies models, `autolevels.exe`, font, manual, icon and the Flet tokenizer next to the exe;
+- runs Inno Setup and produces `installer_output\Albedolizer_Setup_v<version>.exe`.
+
+Requirements: Python on `PATH` and Inno Setup 6/7 (`ISCC.exe`). Useful flags: `-SkipViewer`, `-SkipCli`, `-NoInstaller`.
+
+The exe carries a real Windows version resource (1.7.9), so you can always tell builds apart via file properties.
 
 ---
 
@@ -339,7 +362,7 @@ Albedolizer также доступен прямо внутри **Blender**, **U
 
 ## Что нового в v1.7.9-beta
 
-Релиз про память и скорость. Для 8K-текстуры больше не нужно 16 ГБ ОЗУ.
+Релиз про память, скорость и большую пачку багфиксов. Для 8K-текстуры больше не нужно 16 ГБ ОЗУ.
 
 ### Память
 - **PBR-пайплайн переписан** — полосовая обработка в 8/16-битных буферах вместо нескольких float32-копий кадра. Пик: 4K `2.1 ГБ → 0.57 ГБ`, 8K `8.4 ГБ → 1.9 ГБ`.
@@ -351,26 +374,32 @@ Albedolizer также доступен прямо внутри **Blender**, **U
 - **CLIP** — грузится по требованию и может выгружаться; 174 МБ моделей не висят вечно.
 
 ### Исправлено
+- **Чёрный вьюпорт после AI-коррекции** — в обёртке LUTwithBGrid потерялось умножение на 255: float-выход модели 0..1 обрезался до 0/1 и превью становилось чёрным.
+- **Вкладка Realism падала** — лишняя ось в полосовом high-pass ломала broadcast.
+- **Крестик не закрывал окно** — `Window.close()` это корутина, вызывалась без `await`; свёрнуть/развернуть тоже не применялись без `window.update()`.
+- **Зона загрузки не реагировала на клик** — контейнер с картинкой лежал выше в `Stack` и перехватывал нажатия.
 - **16-битная высота была сломана** — значения не масштабировались в 16-битный диапазон, из-за чего normal/AO/edge считались почти от чёрной карты.
 - **CLIP-токенайзер без `transformers`** — зависимости не было в `requirements.txt`, автоопределение материала падало на чистой установке. Теперь в комплекте свой BPE-токенайзер (id совпадают с HuggingFace CLIP на всех 267 промптах).
 - **16-битный экспорт для движков** — использовался `cv2.imwrite`, который ломается на китайских именах файлов.
 - **Алиасинг в soap-фильтре** — мог вернуть тот же объект PIL, который получил.
 - **Автоопределение языка при первом запуске** — дефолт `ru` в настройках перебивал системный язык.
-- **Версия в About** берётся из `config.py`, а не хардкодится.
+- **`viewer.exe` падал на выводе в консоль** — эмодзи в `print()` при cp1251; плюс сборка вьюера теперь проверяется на наличие moderngl.
 
 ### Интерфейс
-- **Своя полоса заголовка** в цветах приложения: перетаскивание, двойной клик — развернуть, кнопки «свернуть / развернуть / закрыть» с подсветкой.
+- **Своя полоса заголовка** в цветах приложения: перетаскивание, двойной клик — развернуть, работающие кнопки «свернуть / развернуть / закрыть».
+- **Зона загрузки во вьюпорте** (Single и PBR): большая кликабельная область с иконкой, «Нажми, чтобы загрузить текстуру» и списком форматов — больше не нужно догадываться, что текстура грузится кнопкой «Автокоррекция».
+- **Кнопка «Открыть» убрана** из тулбара Single — её заменили зона загрузки, Ctrl+O и плашка с именем файла.
+- **«Автокоррекция» активна сразу после загрузки** текстуры, а не только после проваленной проверки.
 - **Кэш вкладок** — переключение больше не пересобирает сотни контролов; общие прогресс-бары создаются один раз.
 - **Размер окна запоминается** между запусками.
-- **Локализация** — 30+ захардкоженных русских строк переведены на ключи; наборы RU/EN/ZH синхронизированы (по 311 ключей).
+- **Локализация** — 30+ захардкоженных русских строк переведены на ключи; наборы RU/EN/ZH синхронизированы.
+- **Drag & drop на Flet 1.0.3 невозможен** — в API нет событий файлового дропа, а окно принадлежит отдельному Flutter-клиенту, поэтому вместо него сделана кликабельная зона.
 
 ### Репозиторий
 - **Добавлен `.gitignore`** — сборка, веса моделей, кэши и файлы IDE не попадают в git.
 - **Удалён мусор** — `.bak`-копии, тестовые картинки, `FiveK_sRGB.pth`, пустые check-файлы.
 
 ---
-
-## Ранее: v1.7.6-beta
 
 ## Возможности
 
@@ -484,6 +513,23 @@ Albedolizer также доступен прямо внутри **Blender**, **U
     cd Albedolizer
     pip install -r requirements.txt
     python main.py
+
+### Сборка релиза (для мейнтейнера)
+
+Одна команда из корня проекта:
+
+    powershell -ExecutionPolicy Bypass -File .\build_release.ps1
+
+Что она делает:
+- создаёт (и переиспользует) venv для сборки в `%LOCALAPPDATA%\AlbedolizerBuild`: flet 1.0.3, PyInstaller, OpenCV headless, ONNX Runtime, NumPy, Pillow;
+- **чистит `build/`, `dist/`, `dist_cli/`, `__pycache__`** — устаревший `build/` и есть та самая причина, из-за которой в релиз попадал старый интерфейс;
+- собирает `dist\Albedolizer.exe`, `dist\viewer.exe` и `dist_cli\albedolizer_cli.exe`;
+- раскладывает модели, `autolevels.exe`, шрифт, мануал, иконку и токенайзер рядом с exe;
+- запускает Inno Setup и получает `installer_output\Albedolizer_Setup_v<версия>.exe`.
+
+Нужны: Python в `PATH` и Inno Setup 6/7 (`ISCC.exe`). Полезные флаги: `-SkipViewer`, `-SkipCli`, `-NoInstaller`.
+
+У exe теперь есть настоящий Windows-ресурс версии (1.7.9), так что сборки можно различать по свойствам файла.
 
 ---
 

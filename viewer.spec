@@ -45,6 +45,14 @@ a = Analysis(
     noarchive=False,
     optimize=0,
 )
+
+# Страховка: без moderngl/imgui билд молча собирается и падает у пользователя.
+_collected = {str(entry[0]) for entry in a.pure}
+for _mod in ("moderngl", "glfw", "imgui_bundle"):
+    if _mod not in _collected:
+        raise SystemExit(
+            f"viewer.spec: модуль '{_mod}' не найден в venv сборки. "
+            f"Установи moderngl, glfw и imgui-bundle и пересобери.")
 pyz = PYZ(a.pure)
 
 exe = EXE(

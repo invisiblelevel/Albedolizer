@@ -17,6 +17,14 @@ from PIL import Image
 
 from imgui_bundle import imgui
 
+# Windows-консоль по умолчанию cp1251 и падает на «⚠»/«→» в print().
+if sys.platform == "win32":
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
 
 # ═══════════════════════════════════════════════════════════
 #  ШЕЙДЕРЫ

@@ -1,20 +1,20 @@
 <#
 .SYNOPSIS
-    Сборка релиза Albedolizer: exe + viewer + CLI + инсталлятор.
+    Albedolizer release build: exe + viewer + CLI + installer.
 
 .DESCRIPTION
-    Скрипт самодостаточный: если нет venv для сборки — создаст его и поставит
-    зависимости. Чистит build/ dist/ dist_cli/ перед сборкой, чтобы в релиз
-    не попадали старые .pyc (именно из-за кэша получалась «старая версия»).
+    Self-contained: creates the build venv and installs dependencies if missing.
+    Cleans build/ dist/ dist_cli/ before building, so stale .pyc files can never
+    end up in a release again.
 
 .PARAMETER SkipViewer
-    Не пересобирать viewer.exe (взять ранее собранный/бэкап).
+    Do not rebuild viewer.exe (use the existing one or the backup).
 
 .PARAMETER SkipCli
-    Не пересобирать headless CLI.
+    Do not rebuild the headless CLI.
 
 .PARAMETER NoInstaller
-    Только exe, без вызова Inno Setup.
+    Build the exe only, skip Inno Setup.
 
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File .\build_release.ps1
@@ -25,7 +25,10 @@ param(
     [switch]$NoInstaller
 )
 
-$ErrorActionPreference = "Stop"
+# Native tools write progress to stderr; without this PS 5.1 treats it as a
+# terminating error. Exit codes are checked explicitly by Assert-Ok.
+$ErrorActionPreference = "Continue"
+
 $Root = $PSScriptRoot
 $BuildRoot = Join-Path $env:LOCALAPPDATA "AlbedolizerBuild"
 $VenvDir = Join-Path $BuildRoot "venv"
@@ -37,43 +40,72 @@ function Write-Step($msg) {
 }
 
 function Assert-Ok($code, $what) {
-    if ($code -ne 0) { throw "$what завершился с кодом $code" }
+    if ($code -ne 0) { throw "$what failed with exit code $code" }
 }
 
-# ─────────────────────────────────────────────────────────────
-# 0. Версия из config.py
-# ─────────────────────────────────────────────────────────────
+# -------------------------------------------------------------
+# 0. Version from config.py
+# -------------------------------------------------------------
 $ConfigSrc = Get-Content (Join-Path $Root "config.py") -Raw -Encoding UTF8
 $AppVersion = [regex]::Match($ConfigSrc, 'APP_VERSION\s*=\s*"([^"]+)"').Groups[1].Value
-if (-not $AppVersion) { throw "Не удалось прочитать APP_VERSION из config.py" }
+if (-not $AppVersion) { throw "Cannot read APP_VERSION from config.py" }
 Write-Host "Albedolizer $AppVersion" -ForegroundColor Green
-Write-Host "Проект: $Root"
+Write-Host "Project: $Root"
 
-# ─────────────────────────────────────────────────────────────
-# 1. Окружение сборки
-# ─────────────────────────────────────────────────────────────
+# -------------------------------------------------------------
+# 0b. Windows version resource (generated from config.py)
+# -------------------------------------------------------------
+$p = $AppVersion.Split(".")
+$v4 = "$($p[0]), $($p[1]), $($p[2]), 0"
+$viText = @"
+VSVersionInfo(
+  ffi=FixedFileInfo(filevers=($v4), prodvers=($v4), mask=0x3f, flags=0x0,
+    OS=0x40004, fileType=0x1, subtype=0x0, date=(0, 0)),
+  kids=[
+    StringFileInfo([StringTable('040904B0', [
+      StringStruct('CompanyName', 'INV.LVL'),
+      StringStruct('FileDescription', 'Albedolizer - PBR Albedo Checker & Optimizer'),
+      StringStruct('FileVersion', '$AppVersion'),
+      StringStruct('InternalName', 'Albedolizer'),
+      StringStruct('LegalCopyright', 'MIT License. INV.LVL, 2026'),
+      StringStruct('OriginalFilename', 'Albedolizer.exe'),
+      StringStruct('ProductName', 'Albedolizer'),
+      StringStruct('ProductVersion', '$AppVersion')])]),
+    VarFileInfo([VarStruct('Translation', [1033, 1200])])
+  ]
+)
+"@
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+[System.IO.File]::WriteAllText((Join-Path $Root "version_info.txt"), $viText, $utf8NoBom)
+
+# -------------------------------------------------------------
+# 1. Build environment
+# -------------------------------------------------------------
 if (-not (Test-Path $VenvPy)) {
-    Write-Step "Создаю venv для сборки: $VenvDir"
+    Write-Step "Creating build venv: $VenvDir"
     python -m venv $VenvDir
     Assert-Ok $LASTEXITCODE "python -m venv"
 }
 
-Write-Step "Проверяю зависимости сборки"
-& $VenvPy -c "import PyInstaller, flet, flet_cli, flet_desktop, cv2, numpy, PIL, onnxruntime" 2>$null
+Write-Step "Checking build dependencies"
+& $VenvPy -c "import PyInstaller, flet, flet_cli, flet_desktop, cv2, numpy, PIL, onnxruntime, moderngl, glfw, imgui_bundle" 2>$null
 if ($LASTEXITCODE -ne 0) {
-    Write-Host "Ставлю недостающие пакеты..." -ForegroundColor Yellow
+    Write-Host "Installing missing packages..." -ForegroundColor Yellow
     & $VenvPy -m pip install --quiet --disable-pip-version-check --upgrade pip
     & $VenvPy -m pip install --quiet --disable-pip-version-check `
         "flet==1.0.3" "flet-cli==1.0.3" "flet-desktop==1.0.3" `
         "numpy>=1.26" "pillow>=10" "opencv-python-headless>=4.8" `
-        "onnxruntime>=1.16" "pyinstaller>=6.0"
+        "onnxruntime>=1.16" "pyinstaller>=6.0" `
+        "moderngl" "glfw" "imgui-bundle"
     Assert-Ok $LASTEXITCODE "pip install"
+    & $VenvPy -c "import PyInstaller, flet, flet_cli, flet_desktop, cv2, numpy, PIL, onnxruntime, moderngl, glfw, imgui_bundle" 2>$null
+    Assert-Ok $LASTEXITCODE "dependency check after install"
 }
 
-# Клиент Flet (Flutter) нужен и PyInstaller-хуку, и рантайму.
+# Flet desktop client (Flutter) is required by the PyInstaller hook and runtime.
 $FletClient = Join-Path $env:USERPROFILE ".flet\client\flet-desktop-full-1.0.3\flet\flet.exe"
 if (-not (Test-Path $FletClient)) {
-    Write-Host "Клиент flet 1.0.3 не найден, запускаю приложение один раз для догрузки..." -ForegroundColor Yellow
+    Write-Host "Flet client 1.0.3 not found, launching the app once to download it..." -ForegroundColor Yellow
     Push-Location $Root
     try {
         $p = Start-Process -FilePath $VenvPy -ArgumentList "main.py" -PassThru
@@ -83,58 +115,58 @@ if (-not (Test-Path $FletClient)) {
     } finally { Pop-Location }
 }
 
-# ─────────────────────────────────────────────────────────────
-# 2. Чистка кэша (главная причина «старой версии» в сборке)
-# ─────────────────────────────────────────────────────────────
-Write-Step "Чищу build/, dist/, dist_cli/, __pycache__"
-foreach ($d in @("build", "dist", "dist_cli")) {
+# -------------------------------------------------------------
+# 2. Clean cache (the usual reason for a "stale" build)
+# -------------------------------------------------------------
+Write-Step "Cleaning build/, dist/, dist_cli/, __pycache__"
+foreach ($d in @("build", "dist", "dist_cli", "build_cli")) {
     $p = Join-Path $Root $d
     if (Test-Path $p) { Remove-Item $p -Recurse -Force }
 }
 Get-ChildItem $Root -Recurse -Directory -Filter "__pycache__" -ErrorAction SilentlyContinue |
     ForEach-Object { Remove-Item $_.FullName -Recurse -Force -ErrorAction SilentlyContinue }
 
-# ─────────────────────────────────────────────────────────────
-# 3. GUI-приложение
-# ─────────────────────────────────────────────────────────────
-Write-Step "Собираю Albedolizer.exe (PyInstaller onefile)"
+# -------------------------------------------------------------
+# 3. GUI application
+# -------------------------------------------------------------
+Write-Step "Building Albedolizer.exe (PyInstaller onefile)"
 & $VenvPy -m PyInstaller --noconfirm --clean `
     --distpath (Join-Path $Root "dist") --workpath (Join-Path $Root "build") `
     (Join-Path $Root "Albedolizer.spec")
 Assert-Ok $LASTEXITCODE "PyInstaller (Albedolizer)"
 
-# ─────────────────────────────────────────────────────────────
+# -------------------------------------------------------------
 # 4. Viewer
-# ─────────────────────────────────────────────────────────────
+# -------------------------------------------------------------
 $ViewerExe = Join-Path $Root "dist\viewer.exe"
 if (-not $SkipViewer) {
-    Write-Step "Собираю viewer.exe"
+    Write-Step "Building viewer.exe"
     & $VenvPy -m PyInstaller --noconfirm --clean `
         --distpath (Join-Path $Root "dist") --workpath (Join-Path $Root "build") `
         (Join-Path $Root "viewer.spec")
     if ($LASTEXITCODE -ne 0) {
-        Write-Warning "viewer.exe не собрался — пробую взять бэкап"
+        Write-Warning "viewer.exe build failed, trying the backup"
         $bak = Join-Path $BuildRoot "viewer_backup.exe"
         if (Test-Path $bak) { Copy-Item $bak $ViewerExe -Force }
-        else { throw "Нет ни сборки viewer, ни бэкапа" }
+        else { throw "No viewer build and no backup" }
     }
 }
 
-# ─────────────────────────────────────────────────────────────
-# 5. CLI (headless, для аддонов) — в отдельную папку
-# ─────────────────────────────────────────────────────────────
+# -------------------------------------------------------------
+# 5. Headless CLI for engine add-ons (separate folder)
+# -------------------------------------------------------------
 if (-not $SkipCli) {
-    Write-Step "Собираю albedolizer_cli.exe"
+    Write-Step "Building albedolizer_cli.exe"
     & $VenvPy -m PyInstaller --noconfirm --clean `
         --distpath (Join-Path $Root "dist_cli") --workpath (Join-Path $Root "build_cli") `
         (Join-Path $Root "albedolizer_cli.spec")
-    if ($LASTEXITCODE -ne 0) { Write-Warning "CLI не собрался (не критично для инсталлятора)" }
+    if ($LASTEXITCODE -ne 0) { Write-Warning "CLI build failed (not required for the installer)" }
 }
 
-# ─────────────────────────────────────────────────────────────
-# 6. Ассеты рядом с exe (их ждёт installer.iss)
-# ─────────────────────────────────────────────────────────────
-Write-Step "Раскладываю модели и ассеты в dist\"
+# -------------------------------------------------------------
+# 6. Runtime assets next to the exe (installer.iss expects them)
+# -------------------------------------------------------------
+Write-Step "Copying models and assets into dist\"
 $Assets = @(
     "autolevels.exe",
     "clip_text_encoder.onnx",
@@ -149,7 +181,7 @@ $Assets = @(
 )
 foreach ($f in $Assets) {
     $src = Join-Path $Root $f
-    if (-not (Test-Path $src)) { throw "Не найден обязательный файл: $f" }
+    if (-not (Test-Path $src)) { throw "Required file is missing: $f" }
     Copy-Item $src (Join-Path $Root "dist\$f") -Force
 }
 foreach ($d in @("clip_tokenizer", "screenshots")) {
@@ -165,13 +197,13 @@ $Need = @("Albedolizer.exe", "viewer.exe", "autolevels.exe",
           "icon.ico", "manual.html", "NotoSansSC-VariableFont_wght.ttf",
           "env.png", "env_blur.png")
 $missing = $Need | Where-Object { -not (Test-Path (Join-Path $Root "dist\$_")) }
-if ($missing) { throw "В dist\ не хватает: $($missing -join ', ')" }
+if ($missing) { throw "Missing in dist: $($missing -join ', ')" }
 
-# ─────────────────────────────────────────────────────────────
-# 7. Инсталлятор (Inno Setup)
-# ─────────────────────────────────────────────────────────────
+# -------------------------------------------------------------
+# 7. Installer (Inno Setup)
+# -------------------------------------------------------------
 if (-not $NoInstaller) {
-    Write-Step "Ищу Inno Setup"
+    Write-Step "Looking for Inno Setup"
     $Iscc = $null
     foreach ($p in @(
         "C:\Program Files\Inno Setup 7\ISCC.exe",
@@ -181,15 +213,8 @@ if (-not $NoInstaller) {
         if (Test-Path $p) { $Iscc = $p; break }
     }
     if (-not $Iscc) {
-        $reg = Get-ItemProperty "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Inno Setup*",
-                                "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Inno Setup*" `
-               -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($reg -and $reg.InstallLocation) {
-            $cand = Join-Path $reg.InstallLocation "ISCC.exe"
-            if (Test-Path $cand) { $Iscc = $cand }
-        }
+        throw "Inno Setup (ISCC.exe) not found. Install Inno Setup 6/7 or run with -NoInstaller"
     }
-    if (-not $Iscc) { throw "Inno Setup (ISCC.exe) не найден. Установи Inno Setup 6/7 или запусти с -NoInstaller" }
 
     Write-Host "ISCC: $Iscc"
     Push-Location $Root
@@ -199,14 +224,14 @@ if (-not $NoInstaller) {
     } finally { Pop-Location }
 }
 
-# ─────────────────────────────────────────────────────────────
-# 8. Итог
-# ─────────────────────────────────────────────────────────────
-Write-Step "Готово"
+# -------------------------------------------------------------
+# 8. Summary
+# -------------------------------------------------------------
+Write-Step "Done"
 $exe = Join-Path $Root "dist\Albedolizer.exe"
 if (Test-Path $exe) {
     $vi = (Get-Item $exe).VersionInfo
-    "{0,-28} {1,8:N1} MB  версия {2}" -f "dist\Albedolizer.exe", ((Get-Item $exe).Length/1MB), $vi.ProductVersion
+    "{0,-28} {1,8:N1} MB  version {2}" -f "dist\Albedolizer.exe", ((Get-Item $exe).Length/1MB), $vi.ProductVersion
 }
 $viewer = Join-Path $Root "dist\viewer.exe"
 if (Test-Path $viewer) {

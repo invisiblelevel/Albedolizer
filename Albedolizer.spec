@@ -16,6 +16,9 @@ APP_VERSION = re.search(r'APP_VERSION\s*=\s*"([^"]+)"', _cfg_src).group(1)
 _ver = APP_VERSION.split(".")
 VERSION_TUPLE = (int(_ver[0]), int(_ver[1]), int(_ver[2]), 0)
 
+_version_file = os.path.join(SPECPATH, "version_info.txt")
+_version_arg = _version_file if os.path.exists(_version_file) else None
+
 a = Analysis(
     ['main.py'],
     pathex=[],
@@ -88,5 +91,5 @@ exe = EXE(
     codesign_identity=None,
     entitlements_file=None,
     icon=['icon.ico'],
-    version=os.path.join(SPECPATH, 'version_info.txt'),
+    version=_version_arg,
 )

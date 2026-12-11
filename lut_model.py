@@ -87,16 +87,19 @@ class LUTwithBGridModel:
             del arr
 
             result = np.transpose(result[0], (1, 2, 0))
-            result_u8 = np.clip(result, 0.0, 1.0).astype(np.uint8)
+            # ВАЖНО: модель отдаёт float 0..1, а не 0..255.
+            # Без умножения на 255 весь кадр превращался в чёрный.
+            result_u8 = (np.clip(result, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)
             del result
 
             # L-канал модели
             out_lab = cv2.cvtColor(result_u8, cv2.COLOR_RGB2LAB)
             if (new_w, new_h) != (orig_w, orig_h):
-                L = cv2.resize(out_lab[:, :, 0], (orig_w, orig_h),
+                L = cv2.resize(np.ascontiguousarray(out_lab[:, :, 0]),
+                               (orig_w, orig_h),
                                interpolation=cv2.INTER_CUBIC)
             else:
-                L = out_lab[:, :, 0]
+                L = np.ascontiguousarray(out_lab[:, :, 0])
             del out_lab, result_u8
 
             # A/B — из оригинала
